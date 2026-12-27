@@ -1,0 +1,198 @@
+/// Tracked `up` state (which compose files are running) plus docker compose helpers.
+namespace devctl
+
+priv fn state_home() -> str needs { std.sys.Env } {
+    home_dir() ?? "."
+}
+
+priv fn legacy_path() -> str needs { std.sys.Env } {
+    std.path.join(state_home(), ".devctl-current")
+}
+
+pub fn config_dir() -> str needs { std.sys.Env } {
+    std.path.join(std.path.join(state_home(), ".config"), "devctl")
+}
+
+priv fn current_state_path() -> str needs { std.sys.Env } {
+    std.path.join(config_dir(), "current")
+}
+
+@derive(std.Eq)
+pub struct DevctlCurrentState {
+    pub compose_path: str,
+    pub containers: Vec<str> = [],
+}
+
+/// Migrate legacy ~/.devctl-current to ~/.config/devctl/current if it exists.
+priv fn migrate_config() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    if !path_exists(legacy_path()) { return }
+    try {
+        std.sys.Fs.make_dir_all(config_dir())?
+        std.sys.Fs.rename(legacy_path(), current_state_path())?
+        say("Migrated ~/.devctl-current → ~/.config/devctl/current")
+    } catch {
+        std.sys.IoError { kind, .. } => warn("Warning: could not migrate config: ${kind.message()}"),
+    }
+}
+
+/// One tracked project as the state file records it, or `.None` when the value has another
+/// shape.
+priv fn state_from_value(v: Value) -> Option<DevctlCurrentState> {
+    if !v.is_map() { return .None }
+    let .Some(compose_path) = v.get_str("composePath") else { return .None }
+    let containers: Vec<str> = []
+    match v.get("containers") {
+        .None => (),
+        .Some(.Seq { items }) => for item in items {
+            let .Some(id) = item.as_str() else { return .None }
+            containers.push(id)
+        },
+        .Some(_) => return .None,
+    }
+    .Some(DevctlCurrentState { compose_path, containers })
+}
+
+/// Parse the state file's text, handling all legacy formats:
+/// - Plain text (old compose path)
+/// - Single JSON object (previous format)
+/// - JSON array (new multi-project format)
+pub fn parse_state(text: str) -> Vec<DevctlCurrentState> {
+    let raw = text.trim()
+    if raw.is_empty() { return [] }
+
+    let parsed: Option<Value> = try { .Some(json_parse(raw)?) } catch { Fault { .. } => .None }
+    if parsed is .Some(value) {
+        // New format: array
+        if value is .Seq { items } {
+            let states: Vec<DevctlCurrentState> = []
+            let all_valid = true
+            for item in items {
+                match state_from_value(item) {
+                    .Some(state) => states.push(state),
+                    .None => { all_valid = false },
+                }
+            }
+            if all_valid { return states }
+        }
+
+        // Previous format: single object
+        if state_from_value(value) is .Some(state) { return [state] }
+    }
+
+    // Legacy format: plain text compose path
+    [DevctlCurrentState { compose_path: raw }]
+}
+
+/// The state file's text for `states`: pretty JSON with the camel-case keys devctl has always
+/// written.
+pub fn format_state(states: Vec<DevctlCurrentState>) -> str {
+    let items: Vec<Value> = []
+    for state in states {
+        let item = Value.empty_map()
+        item.set("composePath", Value.str(state.compose_path))
+        item.set("containers", Value.strs(state.containers))
+        items.push(item)
+    }
+    json_encode_pretty(.Seq { items })
+}
+
+priv fn read_state_file() -> Vec<DevctlCurrentState> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    migrate_config()
+    match read_file(current_state_path()) {
+        .Some(raw) => parse_state(raw),
+        .None => [],
+    }
+}
+
+priv fn write_state_file(states: Vec<DevctlCurrentState>) needs { std.sys.Fs, std.sys.Env } fails { Fault } {
+    make_dirs(config_dir())?
+    write_file(current_state_path(), format_state(states))?
+}
+
+pub fn get_all_states() -> Vec<DevctlCurrentState> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    read_state_file()
+}
+
+/// Replace all tracked state with a single project (non-merge behavior).
+pub fn write_current_state(state: DevctlCurrentState) needs { std.sys.Fs, std.sys.Env } fails { Fault } {
+    write_state_file([state.clone()])?
+}
+
+/// Add a project to tracked state, deduping by composePath.
+pub fn add_current_state(state: DevctlCurrentState) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { Fault } {
+    let states: Vec<DevctlCurrentState> = []
+    for s in read_state_file() {
+        if s.compose_path != state.compose_path { states.push(s.clone()) }
+    }
+    states.push(state.clone())
+    write_state_file(states)?
+}
+
+/// Remove a specific project from tracked state by its composePath.
+pub fn remove_state_by_compose_path(compose_path: str) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { Fault } {
+    let states: Vec<DevctlCurrentState> = []
+    for s in read_state_file() {
+        if s.compose_path != compose_path { states.push(s.clone()) }
+    }
+    write_state_file(states)?
+}
+
+priv fn compose_args(compose_path: str, args: Vec<str>) -> Vec<str> {
+    let all: Vec<str> = ["compose", "-f", compose_path.clone()]
+    for a in args { all.push(a.clone()) }
+    all
+}
+
+pub fn get_compose_container_ids(compose_path: str) -> Vec<str> needs { std.sys.Env, std.sys.Process, Session } {
+    let result = run_captured(Spawn { program: "docker", args: compose_args(compose_path, ["ps", "-q"]) }, .CaptureStdout) catch {
+        std.sys.IoError { .. } => return [],
+    }
+    if !result.ok { return [] }
+    let ids: Vec<str> = []
+    for line in result.stdout.trim().split("\n") {
+        if !line.is_empty() { ids.push(line.clone()) }
+    }
+    ids
+}
+
+pub fn force_remove_containers(container_ids: Vec<str>) needs { std.sys.Env, std.sys.Stdio, std.sys.Process, Session } {
+    if container_ids.is_empty() { return }
+
+    let args: Vec<str> = ["rm", "-f"]
+    for id in container_ids { args.push(id.clone()) }
+
+    let result = run_captured(Spawn { program: "docker", args }, .Capture) catch {
+        std.sys.IoError { kind, .. } => {
+            warn("Warning: some containers could not be removed: ${kind.message()}")
+            return
+        },
+    }
+    if !result.ok {
+        warn("Warning: some containers could not be removed: ${result.stderr.trim()}")
+    }
+}
+
+/// Run `docker compose -f <compose> <args>` capturing output; prints the optional message first
+/// and surfaces stderr on failure.
+pub fn compose_capture(compose_path: str, args: Vec<str>, msg: Option<str>) -> str needs { std.sys.Env, std.sys.Stdio, std.sys.Process, Session } fails { Fault } {
+    if msg is .Some(line) { say(line) }
+
+    let result = run_captured(Spawn { program: "docker", args: compose_args(compose_path, args) }, .Capture) catch {
+        std.sys.IoError { kind, .. } => fail fault("could not run docker: ${kind.message()}"),
+    }
+    if !result.ok {
+        warn(result.stderr.trim())
+        fail fault("docker compose ${std.text.join(args, " ")} failed")
+    }
+    result.stdout.clone()
+}
+
+/// Run `docker compose -f <compose> <args>` with inherited stdio (interactive) and exit the
+/// process with the child's status code on failure.
+pub fn compose_interactive(compose_path: str, args: Vec<str>) needs { std.sys.Env, std.sys.Process, Session } fails { Fault } {
+    let exit = run_attached(Spawn { program: "docker", args: compose_args(compose_path, args) }) catch {
+        std.sys.IoError { kind, .. } => fail fault("could not run docker: ${kind.message()}"),
+    }
+    let code = exit_code(exit)
+    if code != 0 { exit_with(code) }
+}

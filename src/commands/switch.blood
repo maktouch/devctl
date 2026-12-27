@@ -1,0 +1,10 @@
+/// Switch services and/or environment: prompt, compile, then up.
+namespace devctl
+
+pub fn run_switch(project: Project, merge: bool) needs { Sys } fails { Fault } {
+    run_switch_current(project)?
+
+    let reloaded = reload_project(project)?
+    run_compile(reloaded)?
+    run_up(reloaded, merge)?
+}

@@ -1,0 +1,28 @@
+namespace devctl
+
+test "json: parses scalars, arrays and objects in order" {
+    let v = json_parse(" {\"b\": 1, \"a\": [true, null, \"x\", 1.5, -3]} ")?
+    assert json_encode(v) == "{\"b\":1,\"a\":[true,null,\"x\",1.5,-3]}"
+}
+
+test "json: refuses text that is not JSON" {
+    let ok: bool = try { let _ = json_parse("bar")?; true } catch { Fault { .. } => false }
+    assert !ok
+    let trailing: bool = try { let _ = json_parse("1 2")?; true } catch { Fault { .. } => false }
+    assert !trailing
+}
+
+test "json: pretty output matches serde_json" {
+    let v = json_parse("{\"a\":1,\"b\":[1,2],\"c\":{},\"d\":[],\"e\":{\"f\":\"g\"}}")?
+    assert json_encode_pretty(v) == "{\n  \"a\": 1,\n  \"b\": [\n    1,\n    2\n  ],\n  \"c\": {},\n  \"d\": [],\n  \"e\": {\n    \"f\": \"g\"\n  }\n}"
+}
+
+test "json: escapes quotes, backslashes and control characters" {
+    assert json_encode(Value.str("a\"b\\c\nd\te")) == "\"a\\\"b\\\\c\\nd\\te\""
+    assert json_encode(json_parse("\"caf\\u00e9 \\u0001\"")?) == "\"café \\u0001\""
+}
+
+test "json: floats keep a fractional part" {
+    assert json_encode(json_parse("1.0")?) == "1.0"
+    assert json_encode(json_parse("3000")?) == "3000"
+}

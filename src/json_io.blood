@@ -1,0 +1,157 @@
+/// JSON text to and from `Value`, in the two shapes `serde_json` writes: compact
+/// (`{"a":1}`) and pretty (two-space indent).
+namespace devctl
+
+/// Parses one JSON document. Surrounding whitespace is allowed; anything else after the value
+/// is refused.
+pub fn json_parse(text: str) -> Value fails { Fault } {
+    let parsed = try { std.json.Value.parse(text)? } catch {
+        std.json.Bad { .. } => fail fault("invalid JSON"),
+    }
+    json_to_value(parsed)
+}
+
+priv fn json_to_value(v: std.json.Value) -> Value {
+    match v {
+        .Null => .Null,
+        .Bool { value } => .Bool { value },
+        .Number { value } => number_to_value(value.text),
+        .Str { value } => .Str { value: value.clone() },
+        .List { items } => {
+            let out: Vec<Value> = []
+            for i in 0..items.len() { out.push(json_to_value(items[i])) }
+            .Seq { items: out }
+        },
+        .Object { keys, values } => {
+            let out = Value.empty_map()
+            for i in 0..keys.len() { out.set(keys[i], json_to_value(values[i])) }
+            out
+        },
+    }
+}
+
+priv fn number_to_value(text: str) -> Value {
+    if !text.contains(".") && !text.contains("e") && !text.contains("E") {
+        let parsed: Option<i64> = try { .Some(std.num.parse_i64(text)?) } catch {
+            std.Malformed { .. } | std.Overflow { .. } => .None,
+        }
+        if parsed is .Some(n) { return .Int { value: n } }
+    }
+    let f: Option<f64> = try { .Some(std.num.parse_f64(text)?) } catch { std.Malformed { .. } => .None }
+    match f {
+        .Some(x) => .Float { value: x },
+        .None => .Str { value: text.clone() },
+    }
+}
+
+/// Appends `s` as a JSON string, escaped the way `serde_json` escapes one.
+pub fn push_json_string(mut out: str, s: str) {
+    out.push("\"")
+    for c in s.chars() {
+        if c == 34 { out.push("\\\"") }
+        else if c == 92 { out.push("\\\\") }
+        else if c == 10 { out.push("\\n") }
+        else if c == 13 { out.push("\\r") }
+        else if c == 9 { out.push("\\t") }
+        else if c == 8 { out.push("\\b") }
+        else if c == 12 { out.push("\\f") }
+        else if c < 32 || c == 127 {
+            out.push("\\u")
+            std.text.push_hex_u64(mut out, c.to_u64(), 4)
+        }
+        else { std.text.push_scalar(mut out, c) }
+    }
+    out.push("\"")
+}
+
+priv fn json_key(key: Value) -> str {
+    match key {
+        .Null => "null",
+        _ => scalar_to_string(key),
+    }
+}
+
+priv fn push_json_scalar(mut out: str, v: Value) {
+    match v {
+        .Null => out.push("null"),
+        .Bool { value } => out.push(if value { "true" } else { "false" }),
+        .Int { value } => std.text.push_i64(mut out, value),
+        .Float { value } => if std.f64.is_finite(value) { out.push(format_float(value)) } else { out.push("null") },
+        .Str { value } => push_json_string(mut out, value),
+        _ => (),
+    }
+}
+
+/// Compact JSON, as `serde_json::to_string` writes it.
+pub fn json_encode(v: Value) -> str {
+    let out: str = ""
+    push_json(mut out, v)
+    out
+}
+
+priv fn push_json(mut out: str, v: Value) {
+    match v {
+        .Seq { items } => {
+            out.push("[")
+            for i in 0..items.len() {
+                if i > 0 { out.push(",") }
+                push_json(mut out, items[i])
+            }
+            out.push("]")
+        },
+        .Map { entries } => {
+            out.push("{")
+            for i in 0..entries.len() {
+                if i > 0 { out.push(",") }
+                push_json_string(mut out, json_key(entries[i].key))
+                out.push(":")
+                push_json(mut out, entries[i].value)
+            }
+            out.push("}")
+        },
+        _ => push_json_scalar(mut out, v),
+    }
+}
+
+/// Pretty JSON with a two-space indent, as `serde_json::to_string_pretty` writes it.
+pub fn json_encode_pretty(v: Value) -> str {
+    let out: str = ""
+    push_json_pretty(mut out, v, 0)
+    out
+}
+
+priv fn push_spaces(mut out: str, n: u64) {
+    for _i in 0..n { out.push(" ") }
+}
+
+priv fn push_json_pretty(mut out: str, v: Value, indent: u64) {
+    match v {
+        .Seq { items } => {
+            if items.is_empty() { out.push("[]"); return }
+            out.push("[\n")
+            for i in 0..items.len() {
+                if i > 0 { out.push(",\n") }
+                push_spaces(mut out, indent + 2)
+                push_json_pretty(mut out, items[i], indent + 2)
+            }
+            out.push("\n")
+            push_spaces(mut out, indent)
+            out.push("]")
+        },
+        .Map { entries } => {
+            if entries.is_empty() { out.push("{}"); return }
+            out.push("{\n")
+            for i in 0..entries.len() {
+                if i > 0 { out.push(",\n") }
+                push_spaces(mut out, indent + 2)
+                push_json_string(mut out, json_key(entries[i].key))
+                out.push(": ")
+                push_json_pretty(mut out, entries[i].value, indent + 2)
+            }
+            out.push("\n")
+            push_spaces(mut out, indent)
+            out.push("}")
+        },
+        _ => push_json_scalar(mut out, v),
+    }
+}

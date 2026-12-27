@@ -1,0 +1,115 @@
+namespace devctl
+
+const MAIN: str = "/repo/main"
+const WT: str = "/repo/.worktrees/feature"
+
+/// A handler that exists only in the checkouts named by `exists_in`.
+fn fake_handler(cwd: str, exists_in: Vec<str>) -> ResolvedHandler {
+    ResolvedHandler {
+        path: std.path.join(cwd, ".devctl/commands/dev"),
+        exists: exists_in.contains(cwd),
+        is_module: true,
+    }
+}
+
+test "custom command: strips the force flag and reports it" {
+    let result = extract_force_in_worktree_flag(["--worktree", "--force-in-worktree", "--port", "3000"])
+    assert result.argv == ["--worktree", "--port", "3000"]
+    assert result.forced
+}
+
+test "custom command: leaves argv alone when the flag is absent" {
+    let result = extract_force_in_worktree_flag(["--web"])
+    assert result.argv == ["--web"]
+    assert !result.forced
+}
+
+test "custom command: runs the handler from the invoking worktree when it defines it" {
+    let calls: Vec<str> = []
+    let loc = resolve_custom_command_location(.Some(WT), .Some(MAIN), "/elsewhere") { cwd =>
+        calls.push(cwd.clone())
+        fake_handler(cwd, [WT, MAIN])
+    }
+
+    assert loc.cwd == WT
+    assert loc.handler.path == "/repo/.worktrees/feature/.devctl/commands/dev"
+    assert !loc.fell_back_to_shared
+    // must not touch the shared checkout when not needed
+    assert calls == [WT]
+}
+
+test "custom command: falls back to the main checkout when the worktree lacks the handler" {
+    let calls: Vec<str> = []
+    let loc = resolve_custom_command_location(.Some(WT), .Some(MAIN), "/elsewhere") { cwd =>
+        calls.push(cwd.clone())
+        fake_handler(cwd, [MAIN])
+    }
+
+    assert loc.cwd == MAIN
+    assert loc.handler.path == "/repo/main/.devctl/commands/dev"
+    assert loc.fell_back_to_shared
+    assert calls == [WT, MAIN]
+}
+
+test "custom command: reports a missing handler against the invoking checkout" {
+    let loc = resolve_custom_command_location(.Some(WT), .Some(MAIN), "/elsewhere") { cwd => fake_handler(cwd, []) }
+
+    assert loc.cwd == WT
+    assert !loc.handler.exists
+    assert !loc.fell_back_to_shared
+}
+
+test "custom command: resolves once when invocation and shared are the same checkout" {
+    let calls: Vec<str> = []
+    let loc = resolve_custom_command_location(.Some(MAIN), .Some(MAIN), "/elsewhere") { cwd =>
+        calls.push(cwd.clone())
+        fake_handler(cwd, [MAIN])
+    }
+
+    assert loc.cwd == MAIN
+    assert !loc.fell_back_to_shared
+    assert calls == [MAIN]
+}
+
+test "custom command: uses the fallback cwd when no config was found anywhere" {
+    let calls: Vec<str> = []
+    let loc = resolve_custom_command_location(.None, .None, "/elsewhere") { cwd =>
+        calls.push(cwd.clone())
+        fake_handler(cwd, [])
+    }
+
+    assert loc.cwd == "/elsewhere"
+    assert calls == ["/elsewhere"]
+}
+
+test "custom command: finds handler files modules and index files on disk" {
+    provide { std.sys.Host, Session.Off } {
+        let root = fresh_root("handlers")?
+        put(root, "bin/plain.sh", "echo hi\n")?
+        put(root, "mod/thing.mjs", "export default () => {}\n")?
+        put(root, "dir/index.ts", "export default () => {}\n")?
+        put(root, "empty/readme.txt", "nothing\n")?
+
+        let plain = resolve_handler_file("bin/plain.sh", root, "x")?
+        assert plain.exists && !plain.is_module
+        let module = resolve_handler_file("mod/thing.mjs", root, "x")?
+        assert module.exists && module.is_module
+        let index = resolve_handler_file("dir", root, "x")?
+        assert index.is_module && index.path == std.path.join(root, "dir/index.ts")
+        let missing = resolve_handler_file("nope", root, "x")?
+        assert !missing.exists
+
+        let empty = try { resolve_handler_file("empty", root, "x")?; "" } catch { Fault { message } => message }
+        assert empty == "Custom command \"x\" handler directory missing index file"
+
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "custom command: builds the payload a module handler receives" {
+    let payload = build_payload(["one", "two"], "dev", "/repo/main", .None, .None)
+    assert json_encode(payload) == r#"{"args":["one","two"],"argv":["one","two"],"command":"dev","cwd":"/repo/main","config":null,"project":null,"shared":null,"parameters":{"first":"one","second":"two","array":["dev","one","two"]}}"#
+
+    let bare = build_payload([], "dev", "/repo/main", .None, .None)
+    assert json_encode(bare.get("parameters") ?? Value.Null) == r#"{"first":null,"second":null,"array":["dev"]}"#
+}

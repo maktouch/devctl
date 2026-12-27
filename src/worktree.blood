@@ -1,0 +1,36 @@
+namespace devctl
+
+@derive(std.Eq)
+pub struct WorktreeInfo {
+    /// Directory devctl was invoked from (the linked worktree)
+    pub worktree: str,
+    /// Root of the main checkout that owns the shared .git directory
+    pub main_checkout: str,
+}
+
+priv fn git(cwd: str, args: Vec<str>) -> Option<str> needs { std.sys.Env, std.sys.Process, Session } {
+    let result = run_captured(Spawn { program: "git", args: args.clone(), cwd: cwd.clone() }, .Capture) catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    if !result.ok { return .None }
+    .Some(result.stdout.trim())
+}
+
+/// Detects whether `cwd` lives inside a linked git worktree (created with `git worktree add`).
+/// Returns the main checkout path when it does, or `.None` when `cwd` is the main checkout, not
+/// a git repo, or git is unavailable.
+pub fn detect_linked_worktree(cwd: str) -> Option<WorktreeInfo> needs { std.sys.Fs, std.sys.Env, std.sys.Process, Session } {
+    if !is_dir(cwd) { return .None }
+
+    let .Some(git_dir) = git(cwd, ["rev-parse", "--git-dir"]) else { return .None }
+    let .Some(common_dir) = git(cwd, ["rev-parse", "--git-common-dir"]) else { return .None }
+    let .Some(toplevel) = git(cwd, ["rev-parse", "--show-toplevel"]) else { return .None }
+
+    let abs_git_dir = lexical_resolve(cwd, git_dir)
+    let abs_common_dir = lexical_resolve(cwd, common_dir)
+    if abs_git_dir == abs_common_dir { return .None }
+
+    // The common dir is `<main checkout>/.git`; its parent is the main checkout.
+    let .Some(main_checkout) = parent_dir(abs_common_dir) else { return .None }
+    .Some(WorktreeInfo { worktree: toplevel, main_checkout })
+}

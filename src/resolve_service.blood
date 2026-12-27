@@ -1,0 +1,96 @@
+/// Expand the selected services by reading each service's `.devconfig.*` file.
+namespace devctl
+
+priv const DEVCONFIG_PLACES: [str; 5] = [
+    ".devconfig.yaml",
+    ".devconfig.yml",
+    ".devconfig.cjs",
+    ".devconfig.js",
+    ".devconfig.json",
+]
+
+pub struct ResolvedService {
+    pub name: str,
+    pub path: str,
+    /// The service entry from the project config, augmented with the resolved devconfig keys
+    /// (compose, dotenv, afterSwitch, start, ...).
+    pub config: Value,
+}
+
+pub fn ResolvedService.get(s: ResolvedService, key: str) -> Option<Value> {
+    s.config.get(key)
+}
+
+/// Walk up from `from` looking for a devconfig file (cosmiconfig-style, stopping after the home
+/// directory).
+priv fn search_devconfig(from: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let home = home_dir()
+    let dir: Option<str> = .Some(from.clone())
+
+    while dir is .Some(current) {
+        for place in DEVCONFIG_PLACES {
+            let candidate = std.path.join(current, place)
+            if is_file(candidate) { return .Some(candidate) }
+        }
+        if home == .Some(current.clone()) { return .None }
+        dir = parent_dir(current)
+    }
+
+    .None
+}
+
+/// Merge the `default` section of a devconfig key with the section for the active environment.
+priv fn merge_default_and_env(config: Value, environment: str) -> Value {
+    let default_config = config.get("default") ?? Value.empty_map()
+    let env_config = config.get(environment) ?? Value.empty_map()
+    deep_merge(default_config, env_config)
+}
+
+/// Generate each selected service's resolved configuration.
+pub fn resolve_services(project: Project) -> Vec<ResolvedService> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, Session } fails { Fault } {
+    let environment = project.current_environment() ?? "default"
+    let services: Vec<ResolvedService> = []
+
+    for svc_name in project.current_services() {
+        let .Some(entry) = project.services.get(svc_name) else {
+            warn("Service $svc_name not found in config")
+            continue
+        }
+
+        let config = if entry.is_map() { entry } else { Value.empty_map() }
+
+        // if there's no path, then it's the name of the folder
+        let rel_path = config.get_str("path") ?? svc_name.clone()
+        let path = lexical_resolve(project.cwd, rel_path)
+        config.set("path", Value.str(path))
+
+        let .Some(devconfig_path) = search_devconfig(path) else {
+            say("info: cannot find devconfig file for service $svc_name, using empty default")
+            services.push(ResolvedService { name: svc_name.clone(), path, config })
+            continue
+        }
+
+        let ext = extension_of(devconfig_path)
+
+        if ext == "cjs" || ext == "js" {
+            // Function-style configs run in Node; functions receive (current, project) and
+            // their results are used verbatim.
+            let result = eval_js_devconfig(devconfig_path, project.current, project.to_json())?
+            for e in result.values.entries() {
+                let key = scalar_to_string(e.key)
+                let resolved = if result.functions.contains(key) { e.value.clone() } else { merge_default_and_env(e.value, environment) }
+                config.set(key, move resolved)
+            }
+        } else {
+            let raw = read_file_for(devconfig_path, "reading $devconfig_path")?
+            let parsed = if ext == "json" { json_parse(raw)? } else { yaml_parse(raw)? }
+            for e in parsed.entries() {
+                config.set_key(e.key.clone(), merge_default_and_env(e.value, environment))
+            }
+        }
+
+        services.push(ResolvedService { name: svc_name.clone(), path, config })
+    }
+
+    services
+}

@@ -1,0 +1,122 @@
+/// Bridges to Node.js for the JavaScript extension points devctl has always supported:
+/// function-style `.devconfig.cjs/.js` files and module custom command handlers. The shim runs
+/// `node -e` with a tiny loader; the payload travels through an environment variable and
+/// results come back as JSON.
+namespace devctl
+
+priv const HANDLER_SHIM: str = r#"
+const path = process.argv[1];
+const payload = JSON.parse(process.env.DEVCTL_PAYLOAD || '{}');
+(async () => {
+  let loaded;
+  try {
+    loaded = require(path);
+  } catch (err) {
+    if (err && err.code === 'ERR_REQUIRE_ESM') {
+      loaded = await import(require('url').pathToFileURL(path).href);
+    } else {
+      throw err;
+    }
+  }
+  const handler = (loaded && loaded.default !== undefined) ? loaded.default : loaded;
+  if (typeof handler !== 'function') {
+    console.error('Custom command "' + payload.command + '" handler must export a function');
+    process.exit(1);
+  }
+  await handler(payload);
+})().catch(err => {
+  console.error(err && err.stack ? err.stack : String(err));
+  process.exit(1);
+});
+"#
+
+priv const DEVCONFIG_SHIM: str = r#"
+const path = process.argv[1];
+const input = JSON.parse(process.env.DEVCTL_RESOLVE || '{}');
+(async () => {
+  let loaded;
+  try {
+    loaded = require(path);
+  } catch (err) {
+    if (err && err.code === 'ERR_REQUIRE_ESM') {
+      loaded = await import(require('url').pathToFileURL(path).href);
+    } else {
+      throw err;
+    }
+  }
+  const config = (loaded && loaded.default !== undefined) ? loaded.default : loaded;
+  const out = {values: {}, functions: []};
+  for (const key of Object.keys(config)) {
+    const value = config[key];
+    if (typeof value === 'function') {
+      out.functions.push(key);
+      out.values[key] = await value(input.current, input.project);
+    } else {
+      out.values[key] = value;
+    }
+  }
+  process.stdout.write(JSON.stringify(out));
+})().catch(err => {
+  console.error(err && err.stack ? err.stack : String(err));
+  process.exit(1);
+});
+"#
+
+priv fn node_missing_hint(what: str) -> str {
+    "$what requires Node.js, but `node` was not found on PATH"
+}
+
+/// Run a JS/TS module custom-command handler, passing the payload the same shape devctl 7/8
+/// passed to in-process handlers. A handler that fails ends devctl with its exit status.
+pub fn run_module_handler(handler_path: str, payload: Value, cwd: str, command_name: str) needs { std.sys.Env, std.sys.Process, Session } fails { Fault } {
+    let exit = run_attached(Spawn {
+        program: "node",
+        args: ["-e", HANDLER_SHIM, handler_path.clone()],
+        cwd: cwd.clone(),
+        env: [("DEVCTL_PAYLOAD", json_encode(payload))],
+    }) catch {
+        std.sys.IoError { .. } => fail fault(node_missing_hint("Custom command \"$command_name\"")),
+    }
+    let code = exit_code(exit)
+    if code != 0 { exit_with(code) }
+}
+
+pub struct DevconfigResult {
+    /// Every key of the devconfig, with function keys already evaluated.
+    pub values: Value,
+    /// Keys that were functions (their values skip default/env merging).
+    pub functions: Vec<str>,
+}
+
+/// Evaluate a `.devconfig.cjs`/`.js` file: plain keys come back as data, function keys are
+/// invoked with `(current, project)`.
+pub fn eval_js_devconfig(config_path: str, current: Value, project: Value) -> DevconfigResult needs { std.sys.Env, std.sys.Process, Session } fails { Fault } {
+    let input = Value.empty_map()
+    input.set("current", current.clone())
+    input.set("project", project.clone())
+
+    let output = run_captured(Spawn {
+        program: "node",
+        args: ["-e", DEVCONFIG_SHIM, config_path.clone()],
+        cwd: parent_dir(config_path) ?? ".",
+        env: [("DEVCTL_RESOLVE", json_encode(input))],
+    }, .Capture) catch {
+        std.sys.IoError { .. } => fail fault(node_missing_hint("Evaluating $config_path")),
+    }
+
+    if !output.ok {
+        fail fault("Failed to evaluate $config_path:\n${output.stderr}")
+    }
+
+    let parsed = json_parse(output.stdout) catch {
+        Fault { message } => fail fault("parsing devconfig output of $config_path: $message"),
+    }
+
+    let values = parsed.get("values") ?? .Null
+    let functions: Vec<str> = []
+    for item in (parsed.get("functions") ?? .Null).items() {
+        if item.as_str() is .Some(name) { functions.push(name) }
+    }
+
+    DevconfigResult { values: if values.is_map() { values } else { Value.empty_map() }, functions }
+}

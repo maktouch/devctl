@@ -1,0 +1,28 @@
+namespace devctl
+
+test "state: an empty file tracks nothing" {
+    assert parse_state("").is_empty()
+    assert parse_state("  \n").is_empty()
+}
+
+test "state: reads the multi-project array" {
+    let states = parse_state("[{\"composePath\": \"/a/compose.yaml\", \"containers\": [\"c1\", \"c2\"]}, {\"composePath\": \"/b/compose.yaml\"}]")
+    assert states == [
+        DevctlCurrentState { compose_path: "/a/compose.yaml", containers: ["c1", "c2"] },
+        DevctlCurrentState { compose_path: "/b/compose.yaml" },
+    ]
+}
+
+test "state: reads the previous single-object format" {
+    assert parse_state("{\"composePath\": \"/a/compose.yaml\", \"containers\": [\"c1\"]}") == [DevctlCurrentState { compose_path: "/a/compose.yaml", containers: ["c1"] }]
+}
+
+test "state: reads the legacy plain-text compose path" {
+    assert parse_state("/old/project/.devctl-docker-compose.yaml\n") == [DevctlCurrentState { compose_path: "/old/project/.devctl-docker-compose.yaml" }]
+}
+
+test "state: writes pretty json that reads back the same" {
+    let states: Vec<DevctlCurrentState> = [DevctlCurrentState { compose_path: "/a/compose.yaml", containers: ["c1"] }]
+    assert format_state(states) == "[\n  {\n    \"composePath\": \"/a/compose.yaml\",\n    \"containers\": [\n      \"c1\"\n    ]\n  }\n]"
+    assert parse_state(format_state(states)) == states
+}

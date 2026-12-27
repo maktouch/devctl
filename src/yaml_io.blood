@@ -1,0 +1,326 @@
+/// YAML text to and from `Value`. Reading goes through the `yaml` package; writing follows the
+/// block style `serde_yaml` emits, so the files devctl generates keep their shape.
+namespace devctl
+
+/// Parses the first document of `text`. An empty document reads as `Null`.
+pub fn yaml_parse(text: str) -> Value fails { Fault } {
+    let doc = try { yaml.parse(text)? } catch {
+        yaml.Error { line, col, msg, .. } => fail fault("$msg at line $line column $col"),
+    }
+    match doc.root_id() {
+        .Some(root) => node_to_value(doc, root, 0),
+        .None => .Null,
+    }
+}
+
+priv fn node_to_value(doc: yaml.Doc, id: yaml.NodeId, depth: u64) -> Value {
+    // An alias can only point backwards, but a hostile document still gets a bound.
+    if depth > 512 { return .Null }
+    match doc.kind(id) {
+        .Scalar => scalar_value(doc, id),
+        .Alias => match doc.resolve(id) {
+            .Some(target) => node_to_value(doc, target, depth + 1),
+            .None => .Null,
+        },
+        .Seq => {
+            let items: Vec<Value> = []
+            let cur = doc.first_child(id)
+            while cur is .Some(child) {
+                items.push(node_to_value(doc, child, depth + 1))
+                cur = doc.next_child(id, child)
+            }
+            .Seq { items }
+        },
+        .Map => {
+            let out = Value.empty_map()
+            let cur = doc.first_child(id)
+            while cur is .Some(key_id) {
+                let key = node_to_value(doc, key_id, depth + 1)
+                let value_id = doc.next_child(id, key_id)
+                match value_id {
+                    .Some(vid) => {
+                        out.set_key(move key, node_to_value(doc, vid, depth + 1))
+                        cur = doc.next_child(id, vid)
+                    },
+                    .None => {
+                        out.set_key(move key, .Null)
+                        cur = .None
+                    },
+                }
+            }
+            out
+        },
+        .Doc => match doc.first_child(id) {
+            .Some(child) => node_to_value(doc, child, depth + 1),
+            .None => .Null,
+        },
+    }
+}
+
+/// A plain scalar resolves by the YAML 1.2 core schema; a quoted or block scalar is a string.
+priv fn scalar_value(doc: yaml.Doc, id: yaml.NodeId) -> Value {
+    let text = doc.as_str(id) ?? ""
+    if !(doc.scalar_style(id) is .Plain) { return .Str { value: text } }
+    if doc.is_null(id) { return .Null }
+    if doc.as_bool(id) is .Some(b) { return .Bool { value: b } }
+    if doc.as_i64(id) is .Some(n) { return .Int { value: n } }
+    if doc.as_f64(id) is .Some(x) { return .Float { value: x } }
+    .Str { value: text }
+}
+
+/// Block-style YAML for `v`, ending in a newline.
+pub fn yaml_emit(v: Value) -> str {
+    let out: str = ""
+    match v {
+        .Map { entries } => if entries.is_empty() { out.push("{}\n") } else { emit_map(mut out, entries, 0, false) },
+        .Seq { items } => if items.is_empty() { out.push("[]\n") } else { emit_seq(mut out, items, 0, false) },
+        _ => emit_scalar_line(mut out, v, 0, true),
+    }
+    out
+}
+
+priv fn push_indent(mut out: str, n: u64) {
+    for _i in 0..n { out.push(" ") }
+}
+
+/// Writes the entries of a mapping at `indent`. With `inline_first`, the first entry continues
+/// the line a `- ` already started.
+priv fn emit_map(mut out: str, entries: Vec<Entry>, indent: u64, inline_first: bool) {
+    for i in 0..entries.len() {
+        if !(inline_first && i == 0) { push_indent(mut out, indent) }
+        emit_key(mut out, entries[i].key)
+        out.push(":")
+        match entries[i].value {
+            .Map { entries: inner } => if inner.is_empty() { out.push(" {}\n") } else {
+                out.push("\n")
+                emit_map(mut out, inner, indent + 2, false)
+            },
+            // A sequence under a key sits at the key's own indent, as serde_yaml writes it.
+            .Seq { items } => if items.is_empty() { out.push(" []\n") } else {
+                out.push("\n")
+                emit_seq(mut out, items, indent, false)
+            },
+            _ => {
+                out.push(" ")
+                emit_scalar_line(mut out, entries[i].value, indent, true)
+            },
+        }
+    }
+}
+
+priv fn emit_seq(mut out: str, items: Vec<Value>, indent: u64, inline_first: bool) {
+    for i in 0..items.len() {
+        if !(inline_first && i == 0) { push_indent(mut out, indent) }
+        out.push("-")
+        match items[i] {
+            .Map { entries } => if entries.is_empty() { out.push(" {}\n") } else {
+                out.push(" ")
+                emit_map(mut out, entries, indent + 2, true)
+            },
+            .Seq { items: inner } => if inner.is_empty() { out.push(" []\n") } else {
+                out.push(" ")
+                emit_seq(mut out, inner, indent + 2, true)
+            },
+            _ => {
+                out.push(" ")
+                emit_scalar_line(mut out, items[i], indent, true)
+            },
+        }
+    }
+}
+
+priv fn emit_key(mut out: str, key: Value) {
+    let line: str = ""
+    emit_scalar_line(mut line, key, 0, false)
+    out.push(line.trim_end())
+}
+
+/// Writes a scalar and the newline that ends it. A multi-line string becomes a literal block
+/// (when `allow_block`), whose content is indented two past `indent`.
+priv fn emit_scalar_line(mut out: str, v: Value, indent: u64, allow_block: bool) {
+    match v {
+        .Null => out.push("null\n"),
+        .Bool { value } => out.push(if value { "true\n" } else { "false\n" }),
+        .Int { value } => {
+            std.text.push_i64(mut out, value)
+            out.push("\n")
+        },
+        .Float { value } => {
+            out.push(yaml_float(value))
+            out.push("\n")
+        },
+        .Str { value } => emit_string_line(mut out, value, indent, allow_block),
+        // Collections never reach here: the callers write them.
+        .Seq { .. } => out.push("[]\n"),
+        .Map { .. } => out.push("{}\n"),
+    }
+}
+
+priv fn yaml_float(x: f64) -> str {
+    if std.f64.is_nan(x) { return ".nan" }
+    if !std.f64.is_finite(x) { return if x > 0.0 { ".inf" } else { "-.inf" } }
+    format_float(x)
+}
+
+priv fn emit_string_line(mut out: str, s: str, indent: u64, allow_block: bool) {
+    if plain_safe(s) {
+        out.push(s)
+        out.push("\n")
+        return
+    }
+    if allow_block && block_safe(s) {
+        emit_literal_block(mut out, s, indent)
+        return
+    }
+    if single_quote_safe(s) {
+        out.push("'")
+        out.push(s.replace("'", "''"))
+        out.push("'\n")
+        return
+    }
+    push_json_string(mut out, s)
+    out.push("\n")
+}
+
+priv fn is_control(c: u32) -> bool {
+    c < 32 || c == 127
+}
+
+priv fn has_control(s: str) -> bool {
+    for c in s.chars() {
+        if is_control(c) { return true }
+    }
+    false
+}
+
+priv fn single_quote_safe(s: str) -> bool {
+    !has_control(s)
+}
+
+/// Whether `s` can be a literal block: it has a line break, no other control character but a
+/// tab, and a first line that needs no indentation indicator.
+priv fn block_safe(s: str) -> bool {
+    if !s.contains("\n") { return false }
+    if s.starts_with(" ") || s.starts_with("\n") || s.starts_with("\t") { return false }
+    for c in s.chars() {
+        if is_control(c) && c != 10 && c != 9 { return false }
+    }
+    true
+}
+
+priv fn emit_literal_block(mut out: str, s: str, indent: u64) {
+    let trailing: u64 = 0
+    let at: u64 = s.len()
+    while at > 0 && s.byte(at - 1) == 10 {
+        trailing += 1
+        at -= 1
+    }
+    // The header says how many trailing line breaks the block keeps: none, one, or all.
+    out.push(if trailing == 0 { "|-\n" } else if trailing == 1 { "|\n" } else { "|+\n" })
+    let end = if trailing == 0 { s.len() } else { s.len() - 1 }
+    let body: str = s[0..end].clone()
+    for line in body.split("\n") {
+        if !line.is_empty() {
+            push_indent(mut out, indent + 2)
+            out.push(line)
+        }
+        out.push("\n")
+    }
+}
+
+priv fn is_indicator(b: u8) -> bool {
+    b == '-' || b == '?' || b == ':' || b == ',' || b == '[' || b == ']' || b == '{' || b == '}' ||
+    b == '#' || b == '&' || b == '*' || b == '!' || b == '|' || b == '>' || b == '\'' || b == '"' ||
+    b == '%' || b == '@' || b == '`'
+}
+
+/// Whether `s` reads back as the same string when written without quotes.
+priv fn plain_safe(s: str) -> bool {
+    if s.is_empty() { return false }
+    let first = s.byte(0)
+    let last = s.byte(s.len() - 1)
+    if first == ' ' || last == ' ' { return false }
+    if is_indicator(first) {
+        // `-`, `?` and `:` may open a plain scalar when something other than a space follows.
+        let opener = first == '-' || first == '?' || first == ':'
+        if !opener || s.len() == 1 || s.byte(1) == ' ' { return false }
+    }
+    if s.starts_with("---") || s.starts_with("...") { return false }
+    if last == ':' || s.contains(": ") || s.contains(" #") { return false }
+    if has_control(s) { return false }
+    if resolves_as_non_string(s) { return false }
+    true
+}
+
+/// Whether every byte of `s` from `from` on is a digit in `radix`, and there is at least one.
+priv fn all_digits_in(s: str, from: u64, radix: u8) -> bool {
+    if from >= s.len() { return false }
+    for i in from..s.len() {
+        let b = s.byte(i)
+        let ok = if radix == 16 { std.text.is_ascii_hexdigit(b) }
+            else if radix == 8 { b >= '0' && b <= '7' }
+            else if radix == 2 { b == '0' || b == '1' }
+            else { std.text.is_ascii_digit(b) }
+        if !ok { return false }
+    }
+    true
+}
+
+/// Leading zeros followed by digits (`007`): a string in YAML 1.2, but one worth quoting.
+priv fn digits_but_not_number(s: str) -> bool {
+    let from: u64 = if s.starts_with("-") || s.starts_with("+") { 1 } else { 0 }
+    s.len() > from + 1 && s.byte(from) == '0' && all_digits_in(s, from + 1, 10)
+}
+
+/// Whether `s` is a decimal number as Rust's `f64` parser accepts one: digits with an optional
+/// sign, point and exponent.
+priv fn is_decimal_number(s: str) -> bool {
+    let i: u64 = 0
+    if i < s.len() && (s.byte(i) == '+' || s.byte(i) == '-') { i += 1 }
+    let digits: u64 = 0
+    while i < s.len() && std.text.is_ascii_digit(s.byte(i)) {
+        digits += 1
+        i += 1
+    }
+    if i < s.len() && s.byte(i) == '.' {
+        i += 1
+        while i < s.len() && std.text.is_ascii_digit(s.byte(i)) {
+            digits += 1
+            i += 1
+        }
+    }
+    if digits == 0 { return false }
+    if i < s.len() && (s.byte(i) == 'e' || s.byte(i) == 'E') {
+        i += 1
+        if i < s.len() && (s.byte(i) == '+' || s.byte(i) == '-') { i += 1 }
+        if !all_digits_in(s, i, 10) { return false }
+        i = s.len()
+    }
+    i == s.len()
+}
+
+/// Whether plain `s` would read back as a null, a boolean or a number rather than a string, by
+/// the YAML 1.2 core rules serde_yaml follows. Such a string is written in single quotes.
+priv fn resolves_as_non_string(s: str) -> bool {
+    if s == "null" || s == "Null" || s == "NULL" || s == "~" { return true }
+    if s == "true" || s == "True" || s == "TRUE" || s == "false" || s == "False" || s == "FALSE" { return true }
+    if digits_but_not_number(s) { return true }
+
+    // A second sign after a leading `+` is never a number.
+    let unpositive: str = if s.starts_with("+") { s[1..s.len()].clone() } else { s.clone() }
+    if s.starts_with("+") && (unpositive.starts_with("+") || unpositive.starts_with("-")) { return false }
+
+    if unpositive == ".inf" || unpositive == ".Inf" || unpositive == ".INF" { return true }
+    if s == "-.inf" || s == "-.Inf" || s == "-.INF" || s == ".nan" || s == ".NaN" || s == ".NAN" { return true }
+
+    // Hex, octal and binary integers, optionally negative.
+    let body: str = if unpositive.starts_with("-") { unpositive[1..unpositive.len()].clone() } else { unpositive.clone() }
+    if body.starts_with("0x") && all_digits_in(body, 2, 16) { return true }
+    if body.starts_with("0o") && all_digits_in(body, 2, 8) { return true }
+    if body.starts_with("0b") && all_digits_in(body, 2, 2) { return true }
+
+    if !is_decimal_number(unpositive) { return false }
+    // A number too large for a float reads back as a string.
+    let value = std.num.parse_f64(unpositive) catch { std.Malformed { .. } => return true }
+    std.f64.is_finite(value)
+}

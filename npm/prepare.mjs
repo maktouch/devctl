@@ -3,7 +3,7 @@
  * Assembles the npm packages for a release from prebuilt binaries.
  *
  * Usage:
- *   node devctl-rs/npm/prepare.mjs --version 9.0.0 --artifacts ./artifacts --out ./npm-dist
+ *   node npm/prepare.mjs --version 10.0.0 --artifacts ./artifacts --out ./npm-dist
  *
  * Expects binaries at <artifacts>/devctl-<target>/devctl (the layout produced
  * by actions/download-artifact) and writes publishable package directories to

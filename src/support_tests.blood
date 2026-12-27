@@ -1,0 +1,31 @@
+/// Fixtures the test files share.
+namespace devctl
+
+/// A fresh empty directory under the host's temporary directory, as its real path (macOS hands
+/// out a symlinked one, and git reports resolved paths).
+pub fn fresh_root(name: str) -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix(name)?
+    std.sys.Fs.resolve(std.r#test.TempDir.keep(move d))?
+}
+
+/// Writes `text` to `root/rel`, creating the directories above it.
+pub fn put(root: str, rel: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(root, rel)
+    if parent_dir(path) is .Some(dir) { std.sys.Fs.make_dir_all(dir)? }
+    std.sys.write_text(path, text)?
+}
+
+/// Runs git in `cwd` and insists it succeeds.
+pub fn git_ok(cwd: str, args: Vec<str>) needs { std.sys.Env, std.sys.Process, Session } fails { std.sys.IoError, Fault } {
+    let result = run_captured(Spawn { program: "git", args: args.clone(), cwd: cwd.clone() }, .Capture)?
+    if !result.ok { fail fault("git ${std.text.join(args, " ")} failed in $cwd: ${result.stderr}") }
+}
+
+/// A repository at `main` with one commit.
+pub fn git_init(main: str) needs { std.sys.Env, std.sys.Process, Session } fails { std.sys.IoError, Fault } {
+    git_ok(main, ["init"])?
+    git_ok(main, ["config", "user.email", "test@test.dev"])?
+    git_ok(main, ["config", "user.name", "test"])?
+    git_ok(main, ["add", "."])?
+    git_ok(main, ["commit", "-m", "init"])?
+}

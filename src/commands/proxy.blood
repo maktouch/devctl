@@ -1,0 +1,106 @@
+/// Manage the local Caddy reverse proxy.
+namespace devctl
+
+/// `devctl proxy`: show status of the local Caddy reverse proxy.
+pub fn run_proxy_status() needs { Sys } fails { Fault } {
+    let running = is_caddy_running()
+
+    say("Caddy proxy: ${if running { green("running") } else { red("stopped") }}")
+    say("Config: ${dim(master_caddyfile())}")
+    say("")
+
+    let configs = list_site_configs()?
+
+    if configs.is_empty() {
+        say("No sites registered. Use `devctl proxy add` to add one.")
+        return
+    }
+
+    let rows: Vec<Vec<str>> = []
+    for config in configs {
+        rows.push([config.name.clone(), std.text.join(config.hostnames, ", ")])
+    }
+    say(render_table(["Site", "Hostnames"], rows, .None))
+}
+
+pub fn run_proxy_start() needs { Sys } fails { Fault } {
+    if is_caddy_running() {
+        say(yellow("Caddy proxy is already running."))
+        return
+    }
+
+    say("Starting Caddy proxy...")
+    let started = try { start_caddy()?; true } catch { Fault { .. } => false }
+    if started {
+        say(green("Caddy proxy started."))
+        return
+    }
+
+    let conflicts: Vec<str> = []
+    for port in [80u64, 443u64] {
+        if check_port_in_use(port) is .Some(owner) { conflicts.push("  Port $port: $owner") }
+    }
+
+    if conflicts.is_empty() {
+        fail fault("Caddy failed to start. Check the Caddy logs for details.")
+    }
+    fail fault("Caddy failed to start. The following ports are already in use:\n${std.text.join(conflicts, "\n")}")
+}
+
+pub fn run_proxy_stop() needs { Sys } fails { Fault } {
+    if !is_caddy_running() {
+        say(yellow("Caddy proxy is not running."))
+        return
+    }
+
+    stop_caddy()?
+    say(green("Caddy proxy stopped."))
+}
+
+pub fn run_proxy_reload() needs { Sys } fails { Fault } {
+    if !is_caddy_running() {
+        fail fault("Caddy proxy is not running. Start it first with: devctl proxy start")
+    }
+
+    say("Reloading Caddy proxy...")
+    reload_caddy()?
+    say(green("Caddy proxy reloaded."))
+}
+
+priv fn reload_if_running() needs { Sys } fails { Fault } {
+    if is_caddy_running() {
+        say("Reloading Caddy...")
+        reload_caddy()?
+        say(green("Caddy reloaded."))
+    }
+}
+
+pub fn run_proxy_add(file: Option<str>, name: Option<str>, auto_reload: bool) needs { Sys } fails { Fault } {
+    let content = if file is .Some(path) {
+        read_file_for(path, "reading $path")?
+    } else if !std.sys.Stdio.is_tty(0) {
+        let piped = std.sys.Stdio.read_all_bytes(16777216) catch {
+            std.sys.IoError { kind, .. } => fail fault("reading stdin: ${kind.message()}"),
+        }
+        try { piped.to_str()? } catch {
+            std.Malformed { .. } => fail fault("reading stdin: stream did not contain valid UTF-8"),
+        }
+    } else {
+        fail fault("Provide a Caddyfile via --file or pipe content via stdin.")
+    }
+
+    let config_name = add_site_config(content.trim(), name)?
+    say("Added site config: ${cyan(config_name)}")
+
+    if auto_reload { reload_if_running()? }
+}
+
+pub fn run_proxy_remove(name: str, auto_reload: bool) needs { Sys } fails { Fault } {
+    if !remove_site_config(name) {
+        fail fault("Site config \"$name\" not found.")
+    }
+
+    say("Removed site config: ${cyan(name)}")
+
+    if auto_reload { reload_if_running()? }
+}

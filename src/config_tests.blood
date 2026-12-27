@@ -1,0 +1,143 @@
+namespace devctl
+
+priv const DEVCTL_YAML: str = "
+services:
+  - name: api
+    path: services/api
+  - name: web
+    path: services/web
+environment:
+  - name: development
+    description: local dev
+  - name: staging
+    description: staging env
+"
+
+priv fn quiet() -> LoadOptions {
+    LoadOptions { quiet: true }
+}
+
+priv fn make_project(root: str, name: str, with_current: bool) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.path.join(root, name)
+    put(dir, ".devctl.yaml", DEVCTL_YAML)?
+    if with_current {
+        put(dir, ".devctl-current.yaml", "services:\n  - api\nenvironment: development\n")?
+    }
+    dir
+}
+
+test "config: returns none when no config exists anywhere up the tree" {
+    provide { std.sys.Host, Session.Off } {
+        let root = fresh_root("devctl_config")?
+        let dir = std.path.join(root, "empty")
+        std.sys.Fs.make_dir_all(dir)?
+        assert get_project_config(dir, quiet()) is .None
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "config: loads the project, keys services and environment by name and reads current" {
+    provide { std.sys.Host, Session.Off } {
+        let root = fresh_root("devctl_config")?
+        let dir = make_project(root, "basic", true)?
+
+        let .Some(config) = get_project_config(dir, quiet()) else { fail fault("config not found") }
+        assert config.cwd == dir
+        assert config.paths == Paths {
+            project: std.path.join(dir, ".devctl.yaml"),
+            compose: std.path.join(dir, ".devctl-docker-compose.yaml"),
+            current: std.path.join(dir, ".devctl-current.yaml"),
+            scripts: std.path.join(dir, ".devctl-scripts.yaml"),
+        }
+
+        let api = config.services.get("api") ?? .Null
+        assert api.get_str("name") == .Some("api")
+        assert api.get_str("path") == .Some("services/api")
+
+        let staging = config.environment.get("staging") ?? .Null
+        assert staging.get_str("name") == .Some("staging")
+
+        assert config.current_services() == ["api"]
+        assert config.current_environment() == .Some("development")
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "config: defaults current to an empty mapping when the current file is missing" {
+    provide { std.sys.Host, Session.Off } {
+        let root = fresh_root("devctl_config")?
+        let dir = make_project(root, "no-current", false)?
+        let .Some(config) = get_project_config(dir, quiet()) else { fail fault("config not found") }
+        assert config.current.is_map()
+        assert config.current.entries().is_empty()
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "config: reads the devctl section of a package.json and plain json configs" {
+    provide { std.sys.Host, Session.Off } {
+        let root = fresh_root("devctl_config")?
+        let pkg = std.path.join(root, "pkg")
+        put(pkg, "package.json", "{\"name\": \"x\", \"devctl\": {\"services\": [{\"name\": \"api\"}]}}")?
+        let .Some(from_pkg) = get_project_config(pkg, quiet()) else { fail fault("config not found") }
+        assert from_pkg.paths.project == std.path.join(pkg, "package.json")
+        assert (from_pkg.services.get("api") ?? .Null).is_map()
+
+        // A package.json without a devctl section is skipped, so the search keeps climbing.
+        let nested = std.path.join(pkg, "nested")
+        put(nested, "package.json", "{\"name\": \"inner\"}")?
+        let .Some(climbed) = get_project_config(nested, quiet()) else { fail fault("config not found") }
+        assert climbed.cwd == pkg
+
+        let json_dir = std.path.join(root, "json")
+        put(json_dir, ".devctl.json", "{\"commands\": [{\"name\": \"dev\", \"handler\": \"./dev.sh\", \"description\": \"Run dev\"}]}")?
+        let .Some(from_json) = get_project_config(json_dir, quiet()) else { fail fault("config not found") }
+        assert from_json.commands == [CommandEntry { name: "dev", description: .Some("Run dev"), handler: "./dev.sh" }]
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "config: redirects to the main checkout when run from a linked worktree" {
+    provide { std.sys.Host, Session.Off } {
+        let root = fresh_root("devctl_config")?
+        let main = make_project(root, "wt-main", true)?
+        git_init(main)?
+        let worktree = std.path.join(root, "wt-linked")
+        git_ok(main, ["worktree", "add", worktree.clone()])?
+
+        let .Some(config) = get_project_config(worktree, quiet()) else { fail fault("config not found") }
+        assert config.cwd == main
+
+        let .Some(forced) = get_project_config(worktree, LoadOptions { force_in_worktree: .Some(true), quiet: true }) else { fail fault("config not found") }
+        assert forced.cwd == worktree
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "config: the session decides when the options leave the worktree question open" {
+    provide { std.sys.Host, Session.Forced } {
+        let root = fresh_root("devctl_config")?
+        let main = make_project(root, "wt-main", true)?
+        git_init(main)?
+        let worktree = std.path.join(root, "wt-linked")
+        git_ok(main, ["worktree", "add", worktree.clone()])?
+
+        let .Some(config) = get_project_config(worktree, quiet()) else { fail fault("config not found") }
+        assert config.cwd == worktree
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "config: to_json carries the raw config plus keyed services, cwd and paths" {
+    provide { std.sys.Host, Session.Off } {
+        let root = fresh_root("devctl_config")?
+        let dir = make_project(root, "json", true)?
+        let .Some(config) = get_project_config(dir, quiet()) else { fail fault("config not found") }
+        let json = config.to_json()
+        assert json.get_str("cwd") == .Some(dir.clone())
+        assert (json.get_path("services.web.path") ?? .Null).as_str() == .Some("services/web")
+        assert (json.get_path("paths.compose") ?? .Null).as_str() == .Some(std.path.join(dir, ".devctl-docker-compose.yaml"))
+        assert (json.get_path("current.environment") ?? .Null).as_str() == .Some("development")
+        std.sys.Fs.remove_tree(root)?
+    }
+}

@@ -1,3 +1,6 @@
+# The file keeps its original name: npm Trusted Publishing is tied to this
+# workflow's filename, so renaming it would break publishing until every
+# package's trusted publisher is updated on npmjs.com.
 name: Release (npm)
 
 on:
@@ -10,7 +13,7 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # Publish only when the version in Cargo.toml is not on npm yet, so pushes
+  # Publish only when the version in package.blood is not on npm yet, so pushes
   # to master are idempotent and a version bump cuts a release.
   check:
     runs-on: ubuntu-latest
@@ -23,7 +26,7 @@ jobs:
       - name: Read version and compare with npm
         id: version
         run: |
-          VERSION=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          VERSION=$(grep -m1 '^ *version:' package.blood | cut -d'"' -f2)
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
           PUBLISHED=$(npm view "@maktouch/devctl@${VERSION}" version 2>/dev/null || true)
@@ -41,12 +44,14 @@ jobs:
     strategy:
       matrix:
         include:
+          # Blood's compiler runs on macOS 15+ (Apple Silicon only).
           - target: aarch64-apple-darwin
-            os: macos-14
-          # Intel runners are retired; cross-compile x64 on Apple Silicon.
-          # Tests are skipped for this target (they run on the arm64 job).
+            os: macos-15
+          # There is no Intel build of the compiler; cross-compile x64 on
+          # Apple Silicon. Tests are skipped for this target (they run on
+          # the arm64 job).
           - target: x86_64-apple-darwin
-            os: macos-14
+            os: macos-15
             skip-tests: true
           # musl → fully static binaries that run on any Linux, old or new
           - target: x86_64-unknown-linux-musl
@@ -54,32 +59,34 @@ jobs:
           - target: aarch64-unknown-linux-musl
             os: ubuntu-24.04-arm
     runs-on: ${{ matrix.os }}
+    env:
+      # Blood targets recent CPUs (AVX2 on x86-64) and macOS 15 by default.
+      # Release binaries go to everyone: build for any CPU, and for the
+      # oldest macOS the compiler can target.
+      BLOOD_CPU: generic
+      MACOSX_DEPLOYMENT_TARGET: '14.4'
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install musl toolchain
-        if: contains(matrix.target, 'musl')
-        run: sudo apt-get update && sudo apt-get install -y musl-tools
-
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/setup-blood
         with:
-          targets: ${{ matrix.target }}
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: ${{ matrix.target }}
+          musl: ${{ contains(matrix.target, 'musl') }}
 
       - name: Test
         if: matrix.skip-tests != true
-        run: cargo test --target ${{ matrix.target }}
+        run: blood test
 
       - name: Build
-        run: cargo build --release --target ${{ matrix.target }}
+        run: blood build --release --target ${{ matrix.target }} -o dist/devctl
+
+      - name: Smoke test
+        if: matrix.skip-tests != true
+        run: ./dist/devctl --version
 
       - uses: actions/upload-artifact@v4
         with:
           name: devctl-${{ matrix.target }}
-          path: target/${{ matrix.target }}/release/devctl
+          path: dist/devctl
           if-no-files-found: error
 
   publish:

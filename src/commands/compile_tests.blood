@@ -1,0 +1,109 @@
+namespace devctl
+
+priv fn compile_fixture(proxy: bool) -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let root = fresh_root("devctl_compile")?
+
+    let proxy_block = if proxy { "proxy:\n  enabled: true\n" } else { "" }
+    let api_proxy = if proxy { "    proxy:\n      - port: 3000\n        paths:\n          - app.localhost\n" } else { "" }
+
+    put(root, ".devctl.yaml", "${proxy_block}services:\n  - name: api\n    path: services/api\n$api_proxy  - name: db\n    path: services/db\nenvironment:\n  - name: development\n    description: local dev\n")?
+    put(root, ".devctl-current.yaml", "services:\n  - api\n  - db\nenvironment: development\ndockerhost:\n  address: 192.168.65.2\n  interfaceName: en0\n")?
+    put(root, "services/api/.devconfig.yaml", "compose:\n  default:\n    api:\n      image: node:20\n      ports:\n        - \"3000:3000\"\ndotenv:\n  default:\n    PORT: 3000\nafterSwitch:\n  default:\n    install: pnpm install\n")?
+    put(root, "services/db/.devconfig.yaml", "compose:\n  default:\n    db:\n      image: mysql:8\nstart:\n  default:\n    wait: ./wait-for-db.sh\n")?
+    root
+}
+
+priv fn compile_in(root: str) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, Session } fails { Fault } {
+    let .Some(project) = get_project_config(root, LoadOptions { quiet: true }) else { fail fault("project config") }
+    run_compile(project)?
+}
+
+priv fn read_output(root: str, name: str) -> Value needs { std.sys.Fs } fails { Fault } {
+    read_yaml(std.path.join(root, name))?
+}
+
+test "compile: merges every selected service into one docker compose file" {
+    provide { std.sys.Host, Session.Off } {
+        let root = compile_fixture(false)?
+        compile_in(root)?
+
+        let compose = read_output(root, ".devctl-docker-compose.yaml")?
+        assert value_eq(compose, yaml_parse("{services: {api: {image: 'node:20', ports: ['3000:3000']}, db: {image: 'mysql:8'}}}")?)
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "compile: writes dotenv files for services that define one" {
+    provide { std.sys.Host, Session.Off } {
+        let root = compile_fixture(false)?
+        compile_in(root)?
+
+        let env = parse_env(read_file(std.path.join(root, "services/api/.env")) ?? "")
+        assert env.entries().len() == 1
+        assert value_eq(env.get("PORT") ?? .Null, .Int { value: 3000 })
+
+        // db has no dotenv section: no file written
+        assert !path_exists(std.path.join(root, "services/db/.env"))
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "compile: merges into an existing env keeping unmanaged keys" {
+    provide { std.sys.Host, Session.Off } {
+        let root = compile_fixture(false)?
+        put(root, "services/api/.env", "SECRET=\"keep-me\"\nPORT=9999\n")?
+        compile_in(root)?
+
+        let env = parse_env(read_file(std.path.join(root, "services/api/.env")) ?? "")
+        assert env.entries().len() == 2
+        assert env.get_str("SECRET") == .Some("keep-me")
+        assert value_eq(env.get("PORT") ?? .Null, .Int { value: 3000 })
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "compile: collects afterSwitch and start scripts per service" {
+    provide { std.sys.Host, Session.Off } {
+        let root = compile_fixture(false)?
+        compile_in(root)?
+
+        let scripts = read_output(root, ".devctl-scripts.yaml")?
+        assert value_eq(scripts, yaml_parse("{afterSwitch: [{name: api, scripts: ['pnpm install']}], start: [{name: db, scripts: ['./wait-for-db.sh']}]}")?)
+
+        // The typed reader `up` uses sees the same entries.
+        let all = read_scripts(std.path.join(root, ".devctl-scripts.yaml"))
+        assert all.get("afterSwitch") == [ScriptEntry { name: "api", scripts: ["pnpm install"] }]
+        assert all.get("start") == [ScriptEntry { name: "db", scripts: ["./wait-for-db.sh"] }]
+        assert all.get("beforeSwitch").is_empty()
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "compile: adds the devctl-proxy service with routes when the proxy is enabled" {
+    provide { std.sys.Host, Session.Off } {
+        let root = compile_fixture(true)?
+        compile_in(root)?
+
+        let compose = read_output(root, ".devctl-docker-compose.yaml")?
+        let .Some(proxy) = compose.get_path("services.devctl-proxy") else { fail fault("devctl-proxy service") }
+
+        assert proxy.get_str("image") == .Some("maktouch/devctl-proxy:latest")
+        assert proxy.get_str("restart") == .Some("always")
+        assert value_eq(proxy.get("ports") ?? .Null, Value.strs(["80:80"]))
+
+        let .Some(devctl_proxy_env) = (proxy.get_path("environment.DEVCTL_PROXY") ?? .Null).as_str() else { fail fault("DEVCTL_PROXY env") }
+        assert value_eq(json_parse(devctl_proxy_env)?, json_parse("{\"routes\": {\"app.localhost\": \"http://192.168.65.2:3000\"}, \"proxy\": {\"enabled\": true}}")?)
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "compile: leaves the proxy out when not enabled" {
+    provide { std.sys.Host, Session.Off } {
+        let root = compile_fixture(false)?
+        compile_in(root)?
+
+        let compose = read_output(root, ".devctl-docker-compose.yaml")?
+        assert compose.get_path("services.devctl-proxy") is .None
+        std.sys.Fs.remove_tree(root)?
+    }
+}

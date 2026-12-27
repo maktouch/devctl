@@ -1,0 +1,104 @@
+/// Initialize projects and services for devctl.
+namespace devctl
+
+pub struct GeneratedService {
+    pub database: str,
+    pub version: str,
+    pub target: str,
+    pub target_dir: str,
+}
+
+pub fn render_devconfig(database: str, version: str, port: u16, mount: str, env: Vec<(str, str)>) -> str {
+    let out = ""
+    out.push("compose:\n")
+    out.push("  default:\n")
+    out.push("    $database:\n")
+    out.push("      image: \"$database:$version\"\n")
+    out.push("      ports:\n")
+    out.push("        - \"$port:$port\"\n")
+    if !mount.is_empty() {
+        out.push("      volumes:\n")
+        out.push("        - ./.devctl/data/$database:$mount\n")
+    }
+    out.push("      restart: always\n")
+    if env.is_empty() {
+        out.push("      environment: {}\n")
+    } else {
+        out.push("      environment:\n")
+        for (key, value) in env { out.push("        $key: \"$value\"\n") }
+    }
+    out
+}
+
+pub fn render_devctl_yaml(services: Vec<GeneratedService>) -> str {
+    let out = "services:\n"
+    for svc in services {
+        out.push("  - name: \"${svc.database}\"\n")
+        out.push("    path: \"${svc.target_dir}\"\n")
+        out.push("    description: \"${svc.version}\"\n")
+        out.push("    notes: \"Check ${svc.target} for credentials and configuration\"\n")
+    }
+    out.push("\nsecrets:\n- name: vault\nprovider: vault\nconfig:\nendpoint:\n\nenvironment:\n  - name: dev\n    description: Run services locally\n")
+    out
+}
+
+pub fn run_init() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Process } fails { Fault } {
+    say(cyan("Welcome to DevCTL!"))
+    say("This command will help you setup a basic devctl project. Advanced users will need to deep dive into the YAML files generated, and/or generate new ones.")
+    say("")
+
+    let cwd = current_dir()?
+    let all = databases()
+    let db_names: Vec<str> = [db.name.clone() for db in all]
+
+    let selected: Vec<u64> = []
+    while selected.is_empty() {
+        selected = prompt_multi_select(
+            "Select which databases you need locally. If you need something different, just choose one and modify its file afterward.",
+            db_names,
+            [],
+        )?
+        if selected.is_empty() { say("Please select at least one database") }
+    }
+
+    let generated: Vec<GeneratedService> = []
+
+    for idx in selected {
+        let database = all[idx]
+
+        let version_idx = prompt_select("Choose a version for ${yellow(database.name)}", database.versions, 0)?
+        let version = database.versions[version_idx].clone()
+
+        let env: Vec<(str, str)> = []
+        for field in database.env {
+            env.push((field.name.clone(), prompt_input(field.name, field.initial)?))
+        }
+
+        let target_dir = ".devctl/${database.name}"
+        let target = "$target_dir/.devconfig.yaml"
+
+        let rendered = render_devconfig(database.name, version, database.default_port, database.default_mount, env)
+
+        make_dirs(std.path.join(cwd, target_dir))?
+        write_file(std.path.join(cwd, target), rendered)?
+
+        say("${cyan(target)} written.")
+
+        generated.push(GeneratedService { database: database.name.clone(), version, target, target_dir })
+    }
+
+    write_file(std.path.join(cwd, ".devctl.yaml"), render_devctl_yaml(generated))?
+    say("${cyan(".devctl.yaml")} written.")
+
+    write_file(std.path.join(cwd, ".gitignore"), ".devctl-*.yaml")?
+    say("${cyan(".gitignore")} written.")
+
+    say("")
+    say(green("Your project has been successfully bootstrapped!"))
+    say("Please add these files in ${cyan(".gitignore")}:")
+    say("  - .devctl-current.yaml ${dim("(This is your current state)")}")
+    say("  - .devctl-docker-compose.yaml ${dim("(This is your generated docker-compose file)")}")
+    say("  - .devctl/data ${dim("(This is where your databases will save state)")}")
+    say("")
+    say(green("You can now run ${cyan("devctl switch")} in this folder."))
+}

@@ -1,0 +1,33 @@
+/// Builds, creates, starts, and attaches to containers for a service.
+namespace devctl
+
+pub fn run_up(project: Project, merge: bool) needs { Sys } fails { Fault } {
+    let compose = project.paths.compose.clone()
+    let all_scripts = read_scripts(project.paths.scripts)
+
+    run_scripts(all_scripts, "beforeSwitch", false)?
+    run_scripts(all_scripts, "afterSwitch", false)?
+
+    if !merge {
+        // Shut down first (force to skip prompts during automated flow)
+        run_down(project, DownOptions { all: true, force: true })?
+    }
+
+    // Start containers
+    let _ = compose_capture(compose, ["up", "-d"], .Some("Starting docker containers ${dim("(This might take a while the first time)")}"))?
+
+    // Capture container IDs and write state for tracking
+    let containers = get_compose_container_ids(compose)
+
+    let state = DevctlCurrentState { compose_path: compose, containers }
+    if merge {
+        add_current_state(state)?
+    } else {
+        write_current_state(state)?
+    }
+
+    // Show status
+    run_status(project)
+
+    run_scripts(all_scripts, "start", true)?
+}

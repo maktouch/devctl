@@ -1,0 +1,18 @@
+/// Re-prompt services/environment without recomputing the docker host, then recompile (hidden
+/// command).
+namespace devctl
+
+/// Reads the project again, so what follows sees the current file just written.
+pub fn reload_project(project: Project) -> Project needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, Session } fails { Fault } {
+    let .Some(reloaded) = get_project_config(project.cwd, LoadOptions { force_in_worktree: .None, quiet: true }) else {
+        fail fault("Could not reload project configuration")
+    }
+    reloaded
+}
+
+pub fn run_switch_env(project: Project) needs { Sys } fails { Fault } {
+    let selection = prompt_selection(project)?
+    write_file(project.paths.current, current_document(selection, Value.str("")))?
+
+    run_compile(reload_project(project)?)?
+}

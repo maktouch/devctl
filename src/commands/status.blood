@@ -1,0 +1,32 @@
+/// Output information about the current settings.
+namespace devctl
+
+/// A service's notes as the table shows them: indented lines (commands to copy) in cyan.
+priv fn note_text(notes: str) -> str needs { std.sys.Env, std.sys.Stdio } {
+    let lines: Vec<str> = []
+    for line in notes.split("\n") {
+        lines.push(if line.starts_with("    ") { cyan(line) } else { line.clone() })
+    }
+    std.text.join(lines, "\n").trim().clone()
+}
+
+pub fn run_status(project: Project) needs { std.sys.Env, std.sys.Stdio, std.sys.Tty } {
+    say("devctl v$VERSION\n")
+
+    let services = project.current_services()
+
+    if services.is_empty() {
+        say("No services configured")
+        return
+    }
+
+    let rows: Vec<Vec<str>> = []
+    for svc in services {
+        let .Some(service) = project.services.get(svc) else { continue }
+        let name = service.get_str("name") ?? svc.clone()
+        let note = note_text(service.get_str("notes") ?? "")
+        rows.push([name, note])
+    }
+
+    say(render_table(["Service", "Notes"], rows, terminal_width(1)))
+}

@@ -1,0 +1,46 @@
+namespace devctl
+
+test "table: draws the full utf8 box with a header rule and row separators" {
+    let table = render_table(["Service", "Notes"], [["api", "ready"], ["web", ""]], .None)
+    let expected = "┌─────────┬───────┐\n│ Service ┆ Notes │\n╞═════════╪═══════╡\n│ api     ┆ ready │\n├╌╌╌╌╌╌╌╌╌┼╌╌╌╌╌╌╌┤\n│ web     ┆       │\n└─────────┴───────┘"
+    assert table == expected
+}
+
+test "table: gives a cell with several lines a row of its own for each" {
+    let table = render_table(["A", "B"], [["x", "one\ntwo"]], .None)
+    assert table == "┌───┬─────┐\n│ A ┆ B   │\n╞═══╪═════╡\n│ x ┆ one │\n│   ┆ two │\n└───┴─────┘"
+}
+
+test "table: measures colored text by what shows" {
+    assert strip_ansi("\x1b[36m    yarn dev\x1b[0m") == "    yarn dev"
+    assert visible_width("\x1b[36mabc\x1b[0m") == 3
+    let table = render_table(["N"], [["\x1b[36mabc\x1b[0m"], ["abcde"]], .None)
+    assert table == "┌───────┐\n│ N     │\n╞═══════╡\n│ \x1b[36mabc\x1b[0m   │\n├╌╌╌╌╌╌╌┤\n│ abcde │\n└───────┘"
+}
+
+test "table: wraps at spaces and breaks only words that cannot fit" {
+    assert wrap_line("one two three", 7) == ["one two", "three"]
+    assert wrap_line("abcdefghij", 4) == ["abcd", "efgh", "ij"]
+    assert wrap_line("fits", 10) == ["fits"]
+    assert wrap_line("    indented code", 12) == ["    indented", "code"]
+}
+
+test "table: keeps a wrapped colored line colored on every piece" {
+    assert wrap_line("\x1b[36mone two\x1b[0m", 3) == ["\x1b[36mone\x1b[0m", "\x1b[36mtwo\x1b[0m"]
+}
+
+test "table: shrinks only the columns wider than an even share" {
+    assert fit_widths([4, 40], 30) == [4, 26]
+    assert fit_widths([20, 20], 10) == [5, 5]
+    assert fit_widths([3, 4], 30) == [3, 4]
+}
+
+test "table: wraps cells when the table is wider than the terminal" {
+    let table = render_table(["Service", "Notes"], [["api", "alpha beta gamma delta"]], .Some(24))
+    assert table == "┌─────────┬────────────┐\n│ Service ┆ Notes      │\n╞═════════╪════════════╡\n│ api     ┆ alpha beta │\n│         ┆ gamma      │\n│         ┆ delta      │\n└─────────┴────────────┘"
+}
+
+test "table: narrows a wrapped column to its longest line" {
+    let table = render_table(["Service", "Notes"], [["api", "alpha beta gamma delta"]], .Some(26))
+    assert table == "┌─────────┬─────────────┐\n│ Service ┆ Notes       │\n╞═════════╪═════════════╡\n│ api     ┆ alpha beta  │\n│         ┆ gamma delta │\n└─────────┴─────────────┘"
+}

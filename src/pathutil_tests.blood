@@ -1,0 +1,25 @@
+namespace devctl
+
+test "pathutil: resolves relative paths against the base" {
+    assert lexical_resolve("/repo", "services/api") == "/repo/services/api"
+    assert lexical_resolve("/repo/wt", "../main/.git") == "/repo/main/.git"
+    assert lexical_resolve("/repo", "./a/./b/../c") == "/repo/a/c"
+}
+
+test "pathutil: an absolute path ignores the base" {
+    assert lexical_resolve("/repo", "/elsewhere/x") == "/elsewhere/x"
+}
+
+test "pathutil: normalizing keeps leading parent components of a relative path" {
+    assert normalize_path("../a/../../b") == "../../b"
+    assert normalize_path("/a/../../b") == "/b"
+    assert normalize_path("/") == "/"
+}
+
+test "pathutil: parent, base name and extension" {
+    assert parent_dir("/repo/main/.git") == .Some("/repo/main")
+    assert base_name("/repo/package.json") == "package.json"
+    assert extension_of("/repo/.devconfig.cjs") == "cjs"
+    assert extension_of("/repo/.devctl.yaml") == "yaml"
+    assert extension_of("/repo/Makefile") == ""
+}

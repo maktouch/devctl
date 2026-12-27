@@ -1,0 +1,82 @@
+namespace devctl
+
+test "scripts: reads the lifecycle keys compile records" {
+    let all = parse_scripts("beforeSwitch:\n- name: api\n  scripts:\n  - make deps\n  - make seed\nstart:\n- name: web\n  scripts:\n  - yarn dev\n- name: quiet\n")
+    assert all.keys == ["beforeSwitch", "start"]
+    assert all.get("beforeSwitch") == [ScriptEntry { name: "api", scripts: ["make deps", "make seed"] }]
+    assert all.get("start").len() == 2
+    assert all.get("start")[1].scripts.is_empty()
+    assert all.get("afterSwitch").is_empty()
+}
+
+test "scripts: anything that is not the recorded shape reads as no scripts" {
+    assert parse_scripts("start: nope\n").keys.is_empty()
+    assert parse_scripts(": : :\n\t-").keys.is_empty()
+}
+
+test "scripts: splits finished lines off a buffer and keeps the rest" {
+    let pending = std.bytes.Bytes.new()
+    pending.push_str("one\ntwo\r\nthr")
+    assert take_lines(mut pending) == ["one", "two"]
+    assert pending.len() == 3
+    pending.push_str("ee\n")
+    assert take_lines(mut pending) == ["three"]
+    assert pending.is_empty()
+    assert take_lines(mut pending).is_empty()
+}
+
+test "scripts: runs sequential scripts in order and stops at the first failure" {
+    provide { std.sys.Host, Session.Off } {
+        let root = fresh_root("scripts-seq")?
+        let log = std.path.join(root, "log.txt")
+        let all = AllScripts {
+            keys: ["afterSwitch"],
+            entries: [[
+                ScriptEntry { name: "a", scripts: ["echo first >> $log", "echo second >> $log"] },
+                ScriptEntry { name: "b", scripts: ["exit 3", "echo never >> $log"] },
+            ]],
+        }
+        let message = try { run_scripts(all, "afterSwitch", false)?; "" } catch { Fault { message } => message }
+        assert message == "script failed: exit 3"
+        assert std.sys.Fs.read_text(log)? == "first\nsecond\n"
+
+        // A key with nothing recorded is not an error.
+        run_scripts(all, "beforeSwitch", false)?
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "scripts: runs start scripts side by side and waits for all of them" {
+    provide { std.sys.Host, Session.Off } {
+        let root = fresh_root("scripts-par")?
+        let all = AllScripts {
+            keys: ["start"],
+            entries: [[
+                // Each waits for the other's marker, so this only finishes if both run at once.
+                ScriptEntry { name: "left", scripts: ["touch $root/left; while [ ! -e $root/right ]; do sleep 0.05; done; echo left done"] },
+                ScriptEntry { name: "right", scripts: ["touch $root/right; while [ ! -e $root/left ]; do sleep 0.05; done; echo right done >&2"] },
+                ScriptEntry { name: "idle", scripts: [] },
+            ]],
+        }
+        run_scripts(all, "start", true)?
+        assert path_exists(std.path.join(root, "left")) && path_exists(std.path.join(root, "right"))
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "scripts: reports the first start script that fails after the others finish" {
+    provide { std.sys.Host, Session.Off } {
+        let root = fresh_root("scripts-fail")?
+        let all = AllScripts {
+            keys: ["start"],
+            entries: [[
+                ScriptEntry { name: "bad", scripts: ["exit 4"] },
+                ScriptEntry { name: "slow", scripts: ["sleep 0.2; touch $root/finished"] },
+            ]],
+        }
+        let message = try { run_scripts(all, "start", true)?; "" } catch { Fault { message } => message }
+        assert message == "bad exited with code 4"
+        assert path_exists(std.path.join(root, "finished"))
+        std.sys.Fs.remove_tree(root)?
+    }
+}

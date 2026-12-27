@@ -1,0 +1,226 @@
+/// Finding and loading the project config (`.devctl.yaml` and friends).
+namespace devctl
+
+priv const SEARCH_PLACES: [str; 7] = [
+    ".devctl.json",
+    ".devctl.yaml",
+    ".devctl.yml",
+    ".devctlrc.json",
+    ".devctlrc.yaml",
+    ".devctlrc.yml",
+    "package.json",
+]
+
+@derive(std.Eq)
+pub struct Paths {
+    pub project: str,
+    pub compose: str,
+    pub current: str,
+    pub scripts: str,
+}
+
+@derive(std.Eq)
+pub struct CommandEntry {
+    pub name: str,
+    pub description: Option<str> = .None,
+    pub handler: str,
+}
+
+pub struct Project {
+    /// The raw project config as found on disk (services/environment untouched).
+    pub raw: Value,
+    pub cwd: str,
+    pub paths: Paths,
+    /// Services keyed by name, like lodash `keyBy(services, 'name')`.
+    pub services: Value,
+    /// Environments keyed by name.
+    pub environment: Value,
+    pub commands: Vec<CommandEntry>,
+    /// Contents of `.devctl-current.yaml` (an empty mapping when missing or unreadable).
+    pub current: Value,
+}
+
+@derive(Copy)
+pub struct LoadOptions {
+    /// Run against the current worktree even when it is not the main checkout. `.None` falls
+    /// back to the session: `--force-in-worktree` or `DEVCTL_FORCE_IN_WORKTREE`.
+    pub force_in_worktree: Option<bool> = .None,
+    /// Suppress the stderr notice printed when redirecting to the main checkout.
+    pub quiet: bool = false,
+}
+
+priv struct SearchResult {
+    filepath: str,
+    config: Value,
+}
+
+priv fn load_config_file(path: str) -> Option<Value> needs { std.sys.Fs } {
+    let .Some(raw) = read_file(path) else { return .None }
+    if raw.trim().is_empty() { return .None }
+
+    if base_name(path) == "package.json" {
+        let parsed = json_parse(raw) catch { Fault { .. } => return .None }
+        let .Some(section) = parsed.get("devctl") else { return .None }
+        if section.is_null() { return .None }
+        return .Some(section)
+    }
+
+    if extension_of(path) == "json" {
+        return try { .Some(json_parse(raw)?) } catch { Fault { .. } => .None }
+    }
+
+    try { .Some(yaml_parse(raw)?) } catch { Fault { .. } => .None }
+}
+
+/// Walk up from `from`, checking each search place in order, mirroring cosmiconfig's search
+/// (stops after the home directory).
+priv fn search_config(from: str) -> Option<SearchResult> needs { std.sys.Fs, std.sys.Env } {
+    let home = home_dir()
+    let dir: Option<str> = .Some(from.clone())
+
+    while dir is .Some(current) {
+        for place in SEARCH_PLACES {
+            let candidate = std.path.join(current, place)
+            if is_file(candidate) {
+                if load_config_file(candidate) is .Some(config) {
+                    return .Some(SearchResult { filepath: candidate, config })
+                }
+            }
+        }
+        if home == .Some(current.clone()) { return .None }
+        dir = parent_dir(current)
+    }
+
+    .None
+}
+
+/// lodash `keyBy(entries, 'name')`: accepts a sequence of mappings or an already-keyed mapping,
+/// returns entries keyed by their `name` field.
+priv fn key_by_name(value: Option<Value>) -> Value {
+    let out = Value.empty_map()
+    let items: Vec<Value> = match value {
+        .Some(.Seq { items }) => items.clone(),
+        .Some(.Map { entries }) => [e.value.clone() for e in entries],
+        _ => [],
+    }
+    for item in items {
+        if item.get_str("name") is .Some(name) { out.set(name, item.clone()) }
+    }
+    out
+}
+
+/// The `commands` list of a project config. One malformed entry voids the whole list, as a
+/// typed decode would.
+priv fn parse_commands(value: Option<Value>) -> Vec<CommandEntry> {
+    let .Some(.Seq { items }) = value else { return [] }
+    let out: Vec<CommandEntry> = []
+    for item in items {
+        if !item.is_map() { return [] }
+        let .Some(name) = item.get_str("name") else { return [] }
+        let .Some(handler) = item.get_str("handler") else { return [] }
+        let description: Option<str> = match item.get("description") {
+            .None | .Some(.Null) => .None,
+            .Some(.Str { value: text }) => .Some(text.clone()),
+            .Some(_) => return [],
+        }
+        out.push(CommandEntry { name, description, handler })
+    }
+    out
+}
+
+/// The YAML document at `path`; an empty file reads as null.
+pub fn read_yaml(path: str) -> Value needs { std.sys.Fs } fails { Fault } {
+    let raw = read_file_for(path, "reading $path")?
+    if raw.is_empty() { return .Null }
+    try { yaml_parse(raw)? } catch { Fault { message } => fail fault("parsing $path: $message") }
+}
+
+pub fn get_project_config(from: str, options: LoadOptions) -> Option<Project> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, Session } {
+    let .Some(search) = search_config(from) else { return .None }
+
+    let force_in_worktree = options.force_in_worktree ?? Session.force_in_worktree()
+
+    if !force_in_worktree {
+        let config_dir = parent_dir(search.filepath) ?? "."
+        if detect_linked_worktree(config_dir) is .Some(info) {
+            match search_config(info.main_checkout) {
+                .Some(main_search) => {
+                    if !options.quiet {
+                        warn(yellow("devctl: in worktree ${info.worktree}, using main checkout ${info.main_checkout} (pass --force-in-worktree to stay here)"))
+                    }
+                    search = main_search
+                },
+                .None => if !options.quiet {
+                    warn(yellow("devctl: in worktree ${info.worktree} but no devctl config found in main checkout ${info.main_checkout}; running here"))
+                },
+            }
+        }
+    }
+
+    let cwd = parent_dir(search.filepath) ?? "."
+
+    let paths = Paths {
+        project: search.filepath.clone(),
+        compose: std.path.join(cwd, ".devctl-docker-compose.yaml"),
+        current: std.path.join(cwd, ".devctl-current.yaml"),
+        scripts: std.path.join(cwd, ".devctl-scripts.yaml"),
+    }
+
+    let raw = if search.config.is_map() { search.config.clone() } else { Value.empty_map() }
+
+    let services = key_by_name(raw.get("services"))
+    let environment = key_by_name(raw.get("environment"))
+    let commands = parse_commands(raw.get("commands"))
+
+    let current = read_yaml(paths.current) catch { Fault { .. } => .Null }
+    if !current.is_map() { current = Value.empty_map() }
+
+    .Some(Project { raw, cwd, paths, services, environment, commands, current })
+}
+
+/// Dotted-path lookup into the raw config, like lodash `get`.
+pub fn Project.raw_get(p: Project, path: str) -> Option<Value> {
+    p.raw.get_path(path)
+}
+
+/// Selected service names from `.devctl-current.yaml`.
+pub fn Project.current_services(p: Project) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in (p.current.get("services") ?? .Null).items() {
+        if item.as_str() is .Some(name) { out.push(name) }
+    }
+    out
+}
+
+pub fn Project.current_environment(p: Project) -> Option<str> {
+    p.current.get_str("environment")
+}
+
+/// JSON representation matching the shape TS handlers received: the raw config plus
+/// cwd/paths/current, with services/environment keyed by name.
+pub fn Project.to_json(p: Project) -> Value {
+    let obj = p.raw.clone()
+    obj.set("services", p.services.clone())
+    obj.set("environment", p.environment.clone())
+
+    let commands: Vec<Value> = []
+    for c in p.commands {
+        let entry = Value.empty_map()
+        entry.set("name", Value.str(c.name))
+        if c.description is .Some(d) { entry.set("description", Value.str(d)) }
+        entry.set("handler", Value.str(c.handler))
+        commands.push(entry)
+    }
+    obj.set("commands", .Seq { items: commands })
+    obj.set("current", p.current.clone())
+    obj.set("cwd", Value.str(p.cwd))
+
+    let paths = Value.empty_map()
+    paths.set("project", Value.str(p.paths.project))
+    paths.set("compose", Value.str(p.paths.compose))
+    paths.set("current", Value.str(p.paths.current))
+    paths.set("scripts", Value.str(p.paths.scripts))
+    obj.set("paths", move paths)
+
+    obj
+}

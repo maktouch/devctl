@@ -1,0 +1,35 @@
+name: Set up Blood
+description: Install the Blood toolchain pinned in package.blood, plus the C toolchain it links with.
+
+inputs:
+  musl:
+    description: Also install the musl headers and libc needed for static Linux builds
+    default: 'false'
+
+runs:
+  using: composite
+  steps:
+    - name: Install Clang
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y clang ${{ inputs.musl == 'true' && 'musl-dev' || '' }}
+
+    # The installer is fetched from the same tag as the compiler it installs,
+    # and verifies the release archive against its published checksums.
+    - name: Install Blood
+      shell: bash
+      run: |
+        VERSION=$(grep -m1 'toolchain:' package.blood | cut -d'"' -f2)
+        curl -fsSLO "https://github.com/anomalyco/blood/raw/v${VERSION}/tools/install/install.sh"
+        sh install.sh --version "$VERSION"
+        rm install.sh
+        echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+    - name: Fetch dependencies
+      shell: bash
+      run: |
+        export PATH="$HOME/.blood/bin:$PATH"
+        blood --version
+        blood pkg fetch

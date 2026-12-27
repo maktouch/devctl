@@ -1,0 +1,44 @@
+namespace devctl
+
+/// Lexically resolve `p` against `base`, like Node's `path.resolve`: no filesystem access, `.`
+/// and `..` are collapsed in place.
+pub fn lexical_resolve(base: str, p: str) -> str {
+    let joined = if std.path.is_abs(p) { p.clone() } else { std.path.join(base, p) }
+    normalize_path(joined)
+}
+
+/// Collapse `.` and `..` components without touching the filesystem. A `..` that would climb
+/// above the start of a relative path is kept.
+pub fn normalize_path(path: str) -> str {
+    let absolute = path.starts_with("/")
+    let parts: Vec<str> = []
+    for part in path.split("/") {
+        if part.is_empty() || part == "." { continue }
+        if part == ".." {
+            if !parts.is_empty() && parts[parts.len() - 1] != ".." {
+                let _ = parts.pop() ?? ""
+            } else if !absolute {
+                parts.push("..")
+            }
+            continue
+        }
+        parts.push(part.clone())
+    }
+    let joined = std.text.join(parts, "/")
+    if absolute { "/$joined" } else { joined }
+}
+
+/// The directory holding `path`, or `.None` at the root or for a bare name.
+pub fn parent_dir(path: str) -> Option<str> {
+    try { .Some(std.path.parent(path)?) } catch { NotFound { .. } => .None }
+}
+
+/// The last component of `path`.
+pub fn base_name(path: str) -> str {
+    std.path.file_name(path) ?? ""
+}
+
+/// The extension of `path` without its dot; empty when there is none.
+pub fn extension_of(path: str) -> str {
+    std.path.extension(path) ?? ""
+}
