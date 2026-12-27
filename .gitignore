@@ -2,8 +2,9 @@
 .vscode
 *.code-workspace
 
-# Rust
-/target
+# Blood build output (`blood build` writes the binary next to package.blood)
+/devctl
+/dist
 
 # devctl's own generated files (when dogfooding)
 .devctl-*.yaml

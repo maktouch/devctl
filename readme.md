@@ -17,8 +17,9 @@ DevCTL is a CLI app designed to:
 
 ## Technology Stack
 
-devctl is a single native binary written in **Rust**, distributed through npm
-(prebuilt binaries for macOS and Linux, x64 and arm64). JavaScript extension
+devctl is a single native binary written in **[Blood](https://blood-lang.org/)**,
+distributed through npm (prebuilt binaries for macOS 14.4+ and Linux, x64 and
+arm64). JavaScript extension
 points (`.devconfig.cjs`/`.js` files and JS custom-command handlers) still
 work; they are executed through Node.
 
@@ -117,16 +118,20 @@ module.exports = async function setupSsl({ command, cwd, config, args }) {
 
 ## Development
 
+You need the [Blood](https://blood-lang.org/) toolchain (the version pinned as
+`toolchain` in `package.blood`) and Clang 16+.
+
 ```bash
-cargo build --release   # binary at target/release/devctl
-cargo test              # full test suite
-cargo fmt && cargo clippy --all-targets
+blood pkg fetch         # once: download the dependencies listed in package.lock
+blood build --release   # binary at ./devctl
+blood test              # full test suite
+blood check && blood lint
 ```
 
 Releases are automated: pushing to `master` with a new `version` in
-`Cargo.toml` builds binaries for all platforms and publishes
-`@maktouch/devctl` (plus its platform packages) to npm. See
-`.github/workflows/release-rust.yml`.
+`package.blood` (keep `src/version.blood` in step; a test checks it) builds
+binaries for all platforms and publishes `@maktouch/devctl` (plus its platform
+packages) to npm. See `.github/workflows/release-rust.yml`.
 
 ## Documentation
 

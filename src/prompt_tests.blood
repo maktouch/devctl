@@ -1,0 +1,44 @@
+namespace devctl
+
+fn keys_of(text: str) -> Vec<Key> {
+    let pending = std.bytes.Bytes.new()
+    pending.push_str(text)
+    let keys: Vec<Key> = []
+    while !pending.is_empty() {
+        let (key, used) = decode_key(pending)
+        pending.consume(used)
+        keys.push(key)
+    }
+    keys
+}
+
+test "prompt: reads arrows enter space and letters from terminal bytes" {
+    assert keys_of("\x1b[A\x1b[B\r j") == [Key.Up, Key.Down, Key.Enter, Key.Space, Key.Char { byte: 'j' }]
+    assert keys_of("\x1bOA\x1bOB") == [Key.Up, Key.Down]
+    assert keys_of("\x03") == [Key.Interrupt]
+    assert keys_of("\x7f\n") == [Key.Backspace, Key.Enter]
+}
+
+test "prompt: takes a longer escape sequence as one unknown key" {
+    assert keys_of("\x1b[1;5Ax") == [Key.Unknown, Key.Char { byte: 'x' }]
+    assert keys_of("\x1b") == [Key.Escape]
+}
+
+test "prompt: marks the item under the cursor in a pick one list" {
+    assert select_frame("Pick", ["a", "b", "c"], 1, 3) == ["Pick:", "  a", "> b", "  c"]
+}
+
+test "prompt: shows checkboxes in a pick several list" {
+    assert multi_select_frame("Which", ["a", "b"], [true, false], 1, 2) == ["Which:", "  [x] a", "> [ ] b"]
+}
+
+test "prompt: pages a list longer than the terminal" {
+    assert select_frame("Pick", ["a", "b", "c", "d", "e"], 3, 2) == ["Pick [Page 2/3]:", "  c", "> d"]
+    assert select_frame("Pick", ["a", "b", "c", "d", "e"], 4, 2) == ["Pick [Page 3/3]:", "> e"]
+}
+
+test "prompt: counts the rows a frame takes when lines wrap" {
+    assert rows_of(["short", "0123456789ab"], 10) == 3
+    assert rows_of(["0123456789"], 10) == 1
+    assert rows_of(["a", "b"], 0) == 2
+}

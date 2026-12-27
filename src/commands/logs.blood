@@ -1,0 +1,38 @@
+/// View output from containers.
+namespace devctl
+
+@derive(cli.Command)
+pub struct LogsOptions {
+    @cli.Command(short: "f", help: "Follow log output")
+    pub follow: bool = false,
+    @cli.Command(short: "t", help: "Show timestamps")
+    pub timestamps: bool = false,
+    @cli.Command(help: "Number of lines to show from the end of the logs")
+    pub tail: Option<str> = .None,
+    @cli.Command(help: "Produce monochrome output")
+    pub no_color: bool = false,
+    /// service names and any extra args
+    @cli.Command(positional: true, trailing_var_arg: true, help: "Services to show logs for")
+    pub rest: Vec<str> = [],
+}
+
+/// The `docker compose` arguments `devctl logs` stands for.
+pub fn logs_args(options: LogsOptions) -> Vec<str> {
+    let cmd: Vec<str> = ["logs"]
+
+    if options.follow { cmd.push("-f") }
+    if options.timestamps { cmd.push("-t") }
+    if options.tail is .Some(tail) { cmd.push("--tail=$tail") }
+    if options.no_color { cmd.push("--no-color") }
+
+    for arg in options.rest { cmd.push(arg.clone()) }
+    cmd
+}
+
+pub fn run_logs(project: Project, options: LogsOptions) needs { std.sys.Fs, std.sys.Env, std.sys.Process, Session } fails { Fault } {
+    if !path_exists(project.paths.compose) {
+        fail fault("No docker-compose file found. Run compile or switch first.")
+    }
+
+    compose_interactive(project.paths.compose, logs_args(options))?
+}

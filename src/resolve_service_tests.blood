@@ -1,0 +1,124 @@
+namespace devctl
+
+priv fn yaml(text: str) -> Value fails { Fault } {
+    yaml_parse(text)?
+}
+
+priv fn services_fixture() -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let root = fresh_root("devctl_resolve")?
+    put(root, "services/api/.devconfig.yaml", "
+compose:
+  default:
+    api:
+      image: node:20
+      environment:
+        NODE_ENV: development
+  staging:
+    api:
+      environment:
+        NODE_ENV: staging
+dotenv:
+  default:
+    PORT: 3000
+")?
+
+    // Service whose config entry has no path: the folder is the service name.
+    put(root, "db/.devconfig.cjs", "module.exports = {\n  compose: (current, project) => ({db: {image: 'mysql:8', env: current.environment}}),\n}\n")?
+
+    // Service directory without any devconfig file
+    std.sys.Fs.make_dir_all(std.path.join(root, "bare"))?
+    root
+}
+
+priv fn project_for(root: str, services: Vec<str>, environment: str) -> Project fails { Fault } {
+    let current = Value.empty_map()
+    current.set("services", Value.strs(services))
+    current.set("environment", Value.str(environment))
+
+    let service_map = Value.empty_map()
+    service_map.set("api", yaml("{name: api, path: services/api}")?)
+    service_map.set("db", yaml("{name: db}")?)
+    service_map.set("bare", yaml("{name: bare, path: bare}")?)
+
+    Project {
+        raw: Value.empty_map(),
+        cwd: root.clone(),
+        paths: Paths {
+            project: std.path.join(root, ".devctl.yaml"),
+            compose: std.path.join(root, ".devctl-docker-compose.yaml"),
+            current: std.path.join(root, ".devctl-current.yaml"),
+            scripts: std.path.join(root, ".devctl-scripts.yaml"),
+        },
+        services: service_map,
+        environment: Value.empty_map(),
+        commands: [],
+        current,
+    }
+}
+
+test "resolve: merges the default and environment sections of a yaml devconfig" {
+    provide { std.sys.Host, Session.Off } {
+        let root = services_fixture()?
+        let services = resolve_services(project_for(root, ["api"], "staging")?)?
+        let api = services[0]
+
+        assert api.path == std.path.join(root, "services/api")
+        assert value_eq(api.get("compose") ?? .Null, yaml("{api: {image: 'node:20', environment: {NODE_ENV: staging}}}")?)
+        // No staging section for dotenv: default alone applies
+        assert value_eq(api.get("dotenv") ?? .Null, yaml("{PORT: 3000}")?)
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "resolve: uses only the default section when the environment has no overrides" {
+    provide { std.sys.Host, Session.Off } {
+        let root = services_fixture()?
+        let services = resolve_services(project_for(root, ["api"], "development")?)?
+        let node_env = (services[0].config.get_path("compose.api.environment.NODE_ENV") ?? .Null).as_str()
+        assert node_env == .Some("development")
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "resolve: invokes function-style devconfig entries with current and project" {
+    provide { std.sys.Host, Session.Off } {
+        let root = services_fixture()?
+        let services = resolve_services(project_for(root, ["db"], "staging")?)?
+        let db = services[0]
+
+        assert db.path == std.path.join(root, "db")
+        assert value_eq(db.get("compose") ?? .Null, yaml("{db: {image: 'mysql:8', env: staging}}")?)
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "resolve: keeps a service without a devconfig file with its path resolved" {
+    provide { std.sys.Host, Session.Off } {
+        let root = services_fixture()?
+        let services = resolve_services(project_for(root, ["bare"], "staging")?)?
+        let bare = services[0]
+
+        assert bare.name == "bare"
+        assert bare.path == std.path.join(root, "bare")
+        assert bare.get("compose") is .None
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "resolve: skips services missing from the project config" {
+    provide { std.sys.Host, Session.Off } {
+        let root = services_fixture()?
+        let services = resolve_services(project_for(root, ["ghost", "api"], "staging")?)?
+        assert [s.name.clone() for s in services] == ["api"]
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "resolve: returns an empty list when nothing is selected" {
+    provide { std.sys.Host, Session.Off } {
+        let root = services_fixture()?
+        let services = resolve_services(project_for(root, [], "staging")?)?
+        assert services.is_empty()
+        std.sys.Fs.remove_tree(root)?
+    }
+}

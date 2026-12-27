@@ -1,0 +1,122 @@
+/// Compile docker-compose.yaml and .env files from service configurations.
+namespace devctl
+
+/// Collect `{name, scripts}` entries for a lifecycle key (afterSwitch/start).
+priv fn collect_scripts(services: Vec<ResolvedService>, key: str) -> Vec<ScriptEntry> {
+    let out: Vec<ScriptEntry> = []
+    for service in services {
+        let scripts: Vec<str> = [scalar_to_string(v) for v in (service.get(key) ?? .Null).map_values()]
+        if scripts.is_empty() { continue }
+        out.push(ScriptEntry { name: service.name.clone(), scripts })
+    }
+    out
+}
+
+priv fn build_proxy_service(project: Project) -> Option<Value> needs { std.sys.Fs } fails { Fault } {
+    let enabled = (project.raw_get("proxy.enabled") ?? .Null).as_bool() ?? false
+    if !enabled { return .None }
+
+    let dockerhost = scalar_to_string(project.current.get_path("dockerhost.address") ?? .Null)
+
+    let routes = Value.empty_map()
+    for svc in project.current_services() {
+        let proxies = (project.services.get(svc) ?? .Null).get("proxy") ?? .Null
+        for proxy in proxies.items() {
+            let port = scalar_to_string(proxy.get("port") ?? .Null)
+            let protocol = proxy.get_str("protocol") ?? "http"
+            for path in (proxy.get("paths") ?? .Null).items() {
+                routes.set(scalar_to_string(path), Value.str("$protocol://$dockerhost:$port"))
+            }
+        }
+    }
+
+    let proxy_config = project.raw_get("proxy") ?? Value.empty_map()
+
+    // Inline the SSL key/cert file contents when configured
+    for field in ["key", "cert"] {
+        let .Some(rel) = (project.raw_get("proxy.ssl.$field") ?? .Null).as_str() else { continue }
+        let contents = read_file_for(std.path.join(project.cwd, rel), "reading proxy.ssl.$field at $rel")?
+        let ssl = proxy_config.get("ssl") ?? .Null
+        if !ssl.is_map() { ssl = Value.empty_map() }
+        ssl.set(field, Value.str(contents))
+        proxy_config.set("ssl", move ssl)
+    }
+
+    let http_port = (project.raw_get("proxy.httpPort") ?? .Null).as_u64() ?? 80
+
+    let env_doc = Value.empty_map()
+    env_doc.set("routes", move routes)
+    env_doc.set("proxy", move proxy_config)
+
+    let ports: Vec<str> = ["$http_port:$http_port"]
+    if project.raw_get("proxy.ssl.cert") is .Some(_) && project.raw_get("proxy.ssl.key") is .Some(_) {
+        let https_port = (project.raw_get("proxy.httpsPort") ?? .Null).as_u64() ?? 443
+        ports.push("$https_port:$https_port")
+    }
+
+    let environment = Value.empty_map()
+    environment.set("DEVCTL_PROXY", Value.str(json_encode_pretty(env_doc)))
+
+    let service = Value.empty_map()
+    service.set("image", Value.str("maktouch/devctl-proxy:latest"))
+    service.set("restart", Value.str("always"))
+    service.set("ports", Value.strs(ports))
+    service.set("environment", move environment)
+    .Some(service)
+}
+
+pub fn run_compile(project: Project) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, Session } fails { Fault } {
+    // expand services by reading each services' config
+    let services = resolve_services(project)?
+
+    let final_compose = Value.empty_map()
+
+    // Process each service
+    for service in services {
+        // compile the final docker-compose
+        if service.get("compose") is .Some(compose) {
+            if !compose.is_null() { final_compose = deep_merge(final_compose, compose) }
+        }
+
+        let dotenv = service.get("dotenv") ?? .Null
+        if !dotenv.is_map() { continue }
+
+        let dotenv_path = std.path.join(service.path, ".env")
+
+        // Read existing .env if it exists
+        let final_dotenv = match read_file(dotenv_path) {
+            .Some(raw) => parse_env(raw),
+            .None => Value.empty_map(),
+        }
+        for e in dotenv.entries() {
+            if e.key.as_str() is .Some(key) { final_dotenv.set(key, e.value.clone()) }
+        }
+
+        write_file(dotenv_path, stringify_to_env(final_dotenv))?
+    }
+
+    // Collect scripts
+    let scripts_doc = Value.empty_map()
+    scripts_doc.set("afterSwitch", script_entries_to_value(collect_scripts(services, "afterSwitch")))
+    scripts_doc.set("start", script_entries_to_value(collect_scripts(services, "start")))
+    write_file(project.paths.scripts, yaml_emit(scripts_doc))?
+
+    // Handle proxy configuration
+    if build_proxy_service(project)? is .Some(proxy_service) {
+        if final_compose.is_map() { final_compose.set("devctl-proxy", move proxy_service) }
+    }
+
+    // Check if we need to add a services key.
+    let has_services = match final_compose.get("services") {
+        .Some(v) => !v.is_null(),
+        .None => false,
+    }
+    let compose_to_write = if has_services { final_compose } else {
+        let wrapper = Value.empty_map()
+        wrapper.set("services", move final_compose)
+        wrapper
+    }
+
+    // write the final docker-compose to a file in the cwd
+    write_file(project.paths.compose, yaml_emit(compose_to_write))?
+}

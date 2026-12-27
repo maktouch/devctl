@@ -1,0 +1,281 @@
+/// Lifecycle scripts recorded by `compile` into `.devctl-scripts.yaml` (beforeSwitch /
+/// afterSwitch / start).
+namespace devctl
+
+@derive(std.Eq)
+pub struct ScriptEntry {
+    pub name: str,
+    pub scripts: Vec<str> = [],
+}
+
+/// Lifecycle key to the entries recorded under it, in file order.
+pub struct AllScripts {
+    pub keys: Vec<str>,
+    pub entries: Vec<Vec<ScriptEntry>>,
+}
+
+pub fn AllScripts.get(all: AllScripts, key: str) -> Vec<ScriptEntry> {
+    for i in 0..all.keys.len() {
+        if all.keys[i] == key { return all.entries[i].clone() }
+    }
+    []
+}
+
+pub fn script_entries_to_value(entries: Vec<ScriptEntry>) -> Value {
+    let items: Vec<Value> = []
+    for entry in entries {
+        let item = Value.empty_map()
+        item.set("name", Value.str(entry.name))
+        item.set("scripts", Value.strs(entry.scripts))
+        items.push(item)
+    }
+    .Seq { items }
+}
+
+/// The script entries of one lifecycle key, or `.None` when the value has another shape.
+priv fn parse_script_entries(value: Value) -> Option<Vec<ScriptEntry>> {
+    let .Seq { items } = value else { return .None }
+    let out: Vec<ScriptEntry> = []
+    for item in items {
+        let .Some(name) = item.get_str("name") else { return .None }
+        let scripts: Vec<str> = []
+        match item.get("scripts") {
+            .None => (),
+            .Some(.Seq { items: raw }) => for s in raw {
+                let .Some(text) = s.as_str() else { return .None }
+                scripts.push(text)
+            },
+            .Some(_) => return .None,
+        }
+        out.push(ScriptEntry { name, scripts })
+    }
+    .Some(out)
+}
+
+/// Parses a `.devctl-scripts.yaml` document. Anything that doesn't have the recorded shape
+/// reads as no scripts at all.
+pub fn parse_scripts(text: str) -> AllScripts {
+    let empty = AllScripts { keys: [], entries: [] }
+    let doc = yaml_parse(text) catch { Fault { .. } => return empty }
+    let all = AllScripts { keys: [], entries: [] }
+    for e in doc.entries() {
+        let .Some(key) = e.key.as_str() else { return empty }
+        let .Some(entries) = parse_script_entries(e.value) else { return empty }
+        all.keys.push(key)
+        all.entries.push(entries)
+    }
+    all
+}
+
+pub fn read_scripts(path: str) -> AllScripts needs { std.sys.Fs } {
+    match read_file(path) {
+        .Some(text) => parse_scripts(text),
+        .None => AllScripts { keys: [], entries: [] },
+    }
+}
+
+// --- running ----------------------------------------------------------------------------
+
+/// Runs one script through `sh -c`, with its output held back unless it fails.
+priv fn exec_command(cmd: str, msg: str) needs { std.sys.Env, std.sys.Stdio, std.sys.Process, Session } fails { Fault } {
+    say(msg)
+    let result = run_captured(Spawn { program: "sh", args: ["-c", cmd.clone()] }, .Capture) catch {
+        std.sys.IoError { kind, .. } => fail fault(kind.message()),
+    }
+    if !result.ok {
+        warn(result.stderr.trim())
+        fail fault("script failed: $cmd")
+    }
+}
+
+/// Takes the complete lines out of `pending`, leaving whatever follows the last newline. A
+/// line's own `\n` or `\r\n` is dropped.
+pub fn take_lines(mut pending: std.bytes.Bytes) -> Vec<str> {
+    let lines: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..pending.len() {
+        if pending.byte(i) != '\n' { continue }
+        let end = if i > start && pending.byte(i - 1) == '\r' { i - 1 } else { i }
+        lines.push(std.text.from_utf8_lossy(pending.view_range(start, end)))
+        start = i + 1
+    }
+    pending.consume(start)
+    lines
+}
+
+/// One script started by `run_concurrently`, with the output it has produced but not yet
+/// finished a line of.
+priv struct Running {
+    child: std.sys.IoChild,
+    name: str,
+    prefix: str,
+    out: std.bytes.Bytes,
+    err: std.bytes.Bytes,
+    out_open: bool,
+    err_open: bool,
+}
+
+/// What reading a pipe without waiting found.
+@derive(Copy)
+priv enum Polled { Nothing, Data, Closed }
+
+priv fn poll_stream(mut r: Running, stderr: bool) -> Polled {
+    let chunk = std.bytes.Bytes.new()
+    let read = try {
+        if stderr { r.child.read_stderr_within(mut chunk, 0)? } else { r.child.read_stdout_within(mut chunk, 0)? }
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == std.sys.IoKind.TimedOut || kind == std.sys.IoKind.WouldBlock { return .Nothing }
+            return .Closed
+        },
+    }
+    if read == 0 { return .Closed }
+    if stderr { r.err.push_bytes(chunk.view_of()) } else { r.out.push_bytes(chunk.view_of()) }
+    .Data
+}
+
+/// Prints what `r` has written since the last look, a prefixed line at a time. Answers whether
+/// there was anything.
+priv fn pump(mut r: Running) -> bool needs { std.sys.Stdio } {
+    let progressed = false
+    if r.out_open {
+        match poll_stream(mut r, false) {
+            .Nothing => (),
+            .Data => {
+                progressed = true
+                for line in take_lines(mut r.out) { say("${r.prefix} $line") }
+            },
+            .Closed => {
+                progressed = true
+                r.out_open = false
+                if !r.out.is_empty() { say("${r.prefix} ${std.text.from_utf8_lossy(r.out.view_of())}") }
+            },
+        }
+    }
+    if r.err_open {
+        match poll_stream(mut r, true) {
+            .Nothing => (),
+            .Data => {
+                progressed = true
+                for line in take_lines(mut r.err) { warn("${r.prefix} $line") }
+            },
+            .Closed => {
+                progressed = true
+                r.err_open = false
+                if !r.err.is_empty() { warn("${r.prefix} ${std.text.from_utf8_lossy(r.err.view_of())}") }
+            },
+        }
+    }
+    progressed
+}
+
+priv fn start_script(name: str, cmd: str, prefix: str) -> Running needs { std.sys.Env, std.sys.Process, Session } fails { Fault } {
+    let command = std.sys.command("sh")
+    std.sys.arg(mut command, "-c")
+    std.sys.arg(mut command, cmd)
+    if Session.force_in_worktree() && !(std.sys.Env.var(FORCE_IN_WORKTREE_ENV) == .Some("1")) {
+        let vars: Vec<str> = []
+        for (key, value) in std.sys.Env.vars() { vars.push("$key=$value") }
+        vars.push("$FORCE_IN_WORKTREE_ENV=1")
+        command.env = .Some(vars)
+    }
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions {
+        stdin: .Inherit,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: false,
+        reset_sigpipe: false,
+    }) catch {
+        std.sys.IoError { kind, .. } => fail fault("could not start $name: ${kind.message()}"),
+    }
+    Running {
+        child,
+        name: name.clone(),
+        prefix: prefix.clone(),
+        out: std.bytes.Bytes.new(),
+        err: std.bytes.Bytes.new(),
+        out_open: true,
+        err_open: true,
+    }
+}
+
+/// Reaps a script whose pipes have closed and says how it ended: empty when it succeeded.
+priv fn finish(move r: Running) -> str needs { std.sys.Process } {
+    let Running { child, name, .. } = move r
+    let exit = child.wait() catch { std.sys.IoError { kind, .. } => return "$name: ${kind.message()}" }
+    let code = exit_code(exit)
+    if code == 0 { "" } else { "$name exited with code $code" }
+}
+
+priv fn prefix_color(idx: u64, text: str) -> str needs { std.sys.Env, std.sys.Stdio } {
+    match idx % 6 {
+        0 => cyan(text),
+        1 => magenta(text),
+        2 => green(text),
+        3 => yellow(text),
+        4 => blue(text),
+        _ => red(text),
+    }
+}
+
+/// Run the first script of each entry concurrently with prefixed output, like the
+/// `concurrently` npm package. All of them run to the end; the first failure is reported.
+priv fn run_concurrently(entries: Vec<ScriptEntry>, key: str) needs { std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, Session } fails { Fault } {
+    let runnable: Vec<ScriptEntry> = []
+    for entry in entries {
+        if !entry.scripts.is_empty() { runnable.push(entry.clone()) }
+    }
+    if runnable.is_empty() { return }
+
+    say("Running ${yellow(key)} scripts")
+
+    let first_error = ""
+    let live = Vec.new_linear<Running>()
+    for idx in 0..runnable.len() {
+        let entry = runnable[idx]
+        try {
+            let r = start_script(entry.name, entry.scripts[0], prefix_color(idx, "[${entry.name}]"))?
+            live.push_linear(move r)
+        } catch {
+            Fault { message } => {
+                if first_error.is_empty() { first_error = message }
+            },
+        }
+    }
+
+    // One pass looks at every script still running; a pass that finds nothing new sleeps
+    // briefly instead of spinning.
+    while !live.is_empty_linear() {
+        let progressed = false
+        let next = Vec.new_linear<Running>()
+        Vec.drain_with(move live) { move r =>
+            if pump(mut r) { progressed = true }
+            if r.out_open || r.err_open {
+                next.push_linear(move r)
+            } else {
+                let problem = finish(move r)
+                if !problem.is_empty() && first_error.is_empty() { first_error = problem }
+            }
+        }
+        live = move next
+        if !progressed { std.sys.Clock.sleep(std.time.Duration { ns: 20_000_000 }) }
+    }
+    Vec.drain_with(move live) { move r =>
+        let _ = finish(move r)
+    }
+
+    if !first_error.is_empty() { fail fault(first_error) }
+}
+
+pub fn run_scripts(all: AllScripts, key: str, concurrent: bool) needs { std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, Session } fails { Fault } {
+    let scripts = all.get(key)
+
+    if concurrent { return run_concurrently(scripts, key)? }
+
+    for entry in scripts {
+        say("Running ${yellow(key)} scripts")
+        for cmd in entry.scripts {
+            exec_command(cmd, " ${cyan(entry.name)} $cmd")?
+        }
+    }
+}

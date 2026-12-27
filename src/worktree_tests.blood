@@ -1,0 +1,63 @@
+namespace devctl
+
+priv struct WorktreeFixture {
+    root: str,
+    main: str,
+    worktree: str,
+}
+
+priv fn worktree_fixture() -> WorktreeFixture needs { std.sys.Fs, std.sys.Env, std.sys.Process, Session } fails { std.sys.IoError, Fault } {
+    let root = fresh_root("devctl_worktree")?
+    let main = std.path.join(root, "main")
+    let worktree = std.path.join(root, "wt")
+    put(main, "file.txt", "hi")?
+    git_init(main)?
+    git_ok(main, ["worktree", "add", worktree.clone()])?
+    WorktreeFixture { root, main, worktree }
+}
+
+test "worktree: detects a linked worktree and reports the main checkout" {
+    provide { std.sys.Host, Session.Off } {
+        let fx = worktree_fixture()?
+        let info = detect_linked_worktree(fx.worktree)
+        assert info == .Some(WorktreeInfo { worktree: fx.worktree.clone(), main_checkout: fx.main.clone() })
+        std.sys.Fs.remove_tree(fx.root)?
+    }
+}
+
+test "worktree: detects from a subdirectory of the worktree" {
+    provide { std.sys.Host, Session.Off } {
+        let fx = worktree_fixture()?
+        let sub = std.path.join(fx.worktree, "nested/deep")
+        std.sys.Fs.make_dir_all(sub)?
+        let info = detect_linked_worktree(sub)
+        assert info == .Some(WorktreeInfo { worktree: fx.worktree.clone(), main_checkout: fx.main.clone() })
+        std.sys.Fs.remove_tree(fx.root)?
+    }
+}
+
+test "worktree: returns none in the main checkout" {
+    provide { std.sys.Host, Session.Off } {
+        let fx = worktree_fixture()?
+        assert detect_linked_worktree(fx.main) is .None
+        std.sys.Fs.remove_tree(fx.root)?
+    }
+}
+
+test "worktree: returns none outside any git repository" {
+    provide { std.sys.Host, Session.Off } {
+        let fx = worktree_fixture()?
+        let plain = std.path.join(fx.root, "plain")
+        std.sys.Fs.make_dir_all(plain)?
+        assert detect_linked_worktree(plain) is .None
+        std.sys.Fs.remove_tree(fx.root)?
+    }
+}
+
+test "worktree: returns none for a nonexistent directory" {
+    provide { std.sys.Host, Session.Off } {
+        let fx = worktree_fixture()?
+        assert detect_linked_worktree(std.path.join(fx.root, "does-not-exist")) is .None
+        std.sys.Fs.remove_tree(fx.root)?
+    }
+}

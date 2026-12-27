@@ -1,0 +1,263 @@
+/// The local Caddy reverse proxy: its config directory, site snippets, and daemon control.
+namespace devctl
+
+pub fn caddy_dir() -> str needs { std.sys.Env } {
+    std.path.join(config_dir(), "caddy.d")
+}
+
+pub fn master_caddyfile() -> str needs { std.sys.Env } {
+    std.path.join(config_dir(), "Caddyfile")
+}
+
+pub fn ensure_directories() needs { std.sys.Fs, std.sys.Env } fails { Fault } {
+    make_dirs(caddy_dir())?
+}
+
+priv fn all_digits(s: str) -> bool {
+    for i in 0..s.len() {
+        if !std.text.is_ascii_digit(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn clean_hostname(addr: str) -> str {
+    let host = addr.clone()
+    for prefix in ["http://", "https://"] {
+        if host.starts_with(prefix) {
+            host = host[prefix.len()..host.len()].clone()
+            break
+        }
+    }
+    // Drop any path component
+    let parts = host.split("/")
+    host = if parts.is_empty() { "" } else { parts[0].clone() }
+    // Strip a trailing :port (digits only)
+    let idx = host.rfind(":") catch { NotFound { .. } => return host }
+    if idx + 1 < host.len() && all_digits(host[idx + 1..host.len()]) {
+        return host[0..idx].clone()
+    }
+    host
+}
+
+priv fn is_separator(b: u8) -> bool {
+    b == ',' || std.text.is_ascii_space(b)
+}
+
+/// Splits on whitespace and commas, dropping empty pieces.
+priv fn address_tokens(part: str) -> Vec<str> {
+    let tokens: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..part.len() {
+        if is_separator(part.byte(i)) {
+            if i > start { tokens.push(part[start..i].clone()) }
+            start = i + 1
+        }
+    }
+    if part.len() > start { tokens.push(part[start..part.len()].clone()) }
+    tokens
+}
+
+priv fn site_addresses(content: str) -> Vec<Vec<str>> {
+    let blocks: Vec<Vec<str>> = []
+    let brace_depth: i64 = 0
+
+    for line in content.split("\n") {
+        let trimmed = line.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") { continue }
+
+        // Snippet definitions like (snippet-name) are not site addresses, but their braces
+        // still have to be counted below to keep the depth balanced.
+        let is_snippet = brace_depth == 0 && trimmed.starts_with("(")
+
+        if brace_depth == 0 && !is_snippet && trimmed.contains("{") {
+            let before = trimmed.split("{")
+            let address_part = if before.is_empty() { "" } else { before[0].trim() }
+            if !address_part.is_empty() {
+                let addresses: Vec<str> = []
+                for token in address_tokens(address_part) {
+                    let host = clean_hostname(token)
+                    if !host.is_empty() && host != "*" && !host.starts_with(":") { addresses.push(host) }
+                }
+                if !addresses.is_empty() { blocks.push(addresses) }
+            }
+        }
+
+        for i in 0..trimmed.len() {
+            let b = trimmed.byte(i)
+            if b == '{' { brace_depth += 1 }
+            if b == '}' { brace_depth -= 1 }
+        }
+    }
+
+    blocks
+}
+
+/// Extract the first site address from a Caddyfile snippet. Looks for tokens before the first
+/// `{` at brace-depth 0. Strips protocol, port, and path to return a clean hostname.
+pub fn derive_config_name(content: str) -> Option<str> {
+    let blocks = site_addresses(content)
+    if blocks.is_empty() { return .None }
+    .Some(blocks[0][0].clone())
+}
+
+/// Extract all hostnames from a Caddyfile snippet, deduplicated.
+pub fn extract_hostnames(content: str) -> Vec<str> {
+    let seen: Vec<str> = []
+    for block in site_addresses(content) {
+        for host in block {
+            if !seen.contains(host) { seen.push(host.clone()) }
+        }
+    }
+    seen
+}
+
+pub fn generate_master_caddyfile() needs { std.sys.Fs, std.sys.Env } fails { Fault } {
+    let content = "{\n\t# Managed by devctl proxy\n}\n\nimport ${caddy_dir()}/*.caddy\n"
+    make_dirs(config_dir())?
+    write_file(master_caddyfile(), content)?
+}
+
+/// The status code of the first line of an HTTP response (`HTTP/1.1 200 OK`).
+pub fn http_status_of(response: str) -> Option<u64> {
+    let lines = response.split("\n")
+    if lines.is_empty() { return .None }
+    let words = std.text.split_whitespace(lines[0])
+    if words.len() < 2 || !words[0].starts_with("HTTP/") { return .None }
+    try { .Some(std.num.parse_u64(words[1])?) } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+}
+
+/// Asks Caddy's admin endpoint for its config, giving up after a second.
+priv fn admin_status(addr: std.sys.SocketAddr) -> Option<u64> needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 1, nsec: 0 }))?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, "GET /config/ HTTP/1.1\r\nHost: localhost:2019\r\nConnection: close\r\n\r\n")?
+
+    let response = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + 1_000_000_000
+    while std.sys.Clock.now() < deadline {
+        if std.sys.Net.readable(fd)? == 0 {
+            std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 })
+            continue
+        }
+        if std.sys.Net.recv_upto(fd, mut response, 4096)? == 0 { break }
+        // The status line is all this needs.
+        if response.view_of().find_byte(0, response.len(), '\n') < response.len() { break }
+    }
+    http_status_of(std.text.from_utf8_lossy(response.view_of()))
+}
+
+pub fn is_caddy_running() -> bool needs { std.sys.Net, std.sys.Clock } {
+    let v4 = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), 2019)
+    let v6 = std.sys.SocketAddr.v6(std.sys.Ipv6Addr.from_octets([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]), 2019)
+    for addr in [v4, v6] {
+        let status = admin_status(addr) catch { std.sys.IoError { .. } => .None }
+        if status == .Some(200) { return true }
+    }
+    false
+}
+
+pub fn check_caddy_installed() needs { std.sys.Env, std.sys.Process, Session } fails { Fault } {
+    let found = try { run_captured(Spawn { program: "which", args: ["caddy"] }, .Discard)?.ok } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !found { fail fault("caddy is not installed. Install it with: brew install caddy") }
+}
+
+pub fn start_caddy() needs { Sys } fails { Fault } {
+    check_caddy_installed()?
+    ensure_directories()?
+    generate_master_caddyfile()?
+
+    // `caddy start` returns once the daemon is up or has failed; either way the admin endpoint
+    // below is what decides.
+    let _ = run_captured(Spawn { program: "caddy", args: ["start", "--config", master_caddyfile()] }, .Discard) catch {
+        std.sys.IoError { kind, .. } => fail fault("could not run caddy: ${kind.message()}"),
+    }
+
+    // Wait for Caddy to be ready (up to 5 seconds)
+    let deadline = std.sys.Clock.now() + 5_000_000_000
+    while std.sys.Clock.now() < deadline {
+        if is_caddy_running() { return }
+        std.sys.Clock.sleep(std.time.Duration { ns: 250_000_000 })
+    }
+
+    fail fault("Caddy failed to start within 5 seconds.")
+}
+
+/// The process listening on `port`, as `name (pid N)`, when `lsof` finds one.
+pub fn check_port_in_use(port: u64) -> Option<str> needs { std.sys.Env, std.sys.Process, Session } {
+    let result = run_captured(Spawn { program: "lsof", args: ["-i", ":$port", "-sTCP:LISTEN", "-P", "-n"] }, .Capture) catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    if !result.ok { return .None }
+    parse_lsof_listener(result.stdout)
+}
+
+/// Parse the process name and PID from lsof output (a header, then `COMMAND PID ...` rows).
+pub fn parse_lsof_listener(stdout: str) -> Option<str> {
+    let lines = stdout.trim().split("\n")
+    if lines.len() < 2 { return .None }
+    let parts = std.text.split_whitespace(lines[1])
+    let name = if parts.len() > 0 { parts[0].clone() } else { "?" }
+    let pid = if parts.len() > 1 { parts[1].clone() } else { "?" }
+    .Some("$name (pid $pid)")
+}
+
+pub fn stop_caddy() needs { std.sys.Env, std.sys.Process, Session } fails { Fault } {
+    let exit = run_attached(Spawn { program: "caddy", args: ["stop"] }) catch {
+        std.sys.IoError { kind, .. } => fail fault("could not run caddy: ${kind.message()}"),
+    }
+    if exit_code(exit) != 0 { fail fault("caddy stop failed") }
+}
+
+pub fn reload_caddy() needs { std.sys.Fs, std.sys.Env, std.sys.Process, Session } fails { Fault } {
+    generate_master_caddyfile()?
+    let exit = run_attached(Spawn { program: "caddy", args: ["reload", "--config", master_caddyfile()] }) catch {
+        std.sys.IoError { kind, .. } => fail fault("could not run caddy: ${kind.message()}"),
+    }
+    if exit_code(exit) != 0 { fail fault("caddy reload failed") }
+}
+
+pub fn add_site_config(content: str, name: Option<str>) -> str needs { std.sys.Fs, std.sys.Env } fails { Fault } {
+    ensure_directories()?
+
+    let derived: Option<str> = match name {
+        .Some(given) => .Some(given.clone()),
+        .None => derive_config_name(content),
+    }
+    let .Some(config_name) = derived else {
+        fail fault("Could not determine a name for this config. Ensure your Caddyfile snippet contains a site address, or provide --name.")
+    }
+
+    write_file(std.path.join(caddy_dir(), "$config_name.caddy"), content)?
+    config_name
+}
+
+pub fn remove_site_config(name: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    remove_file(std.path.join(caddy_dir(), "$name.caddy"))
+}
+
+pub struct SiteConfig {
+    pub name: str,
+    pub hostnames: Vec<str>,
+}
+
+pub fn list_site_configs() -> Vec<SiteConfig> needs { std.sys.Fs, std.sys.Env } fails { Fault } {
+    ensure_directories()?
+
+    let configs: Vec<SiteConfig> = []
+    // `Fs.list` hands the entries back sorted by name.
+    let entries = std.sys.Fs.list(caddy_dir()) catch { std.sys.IoError { .. } => return configs }
+
+    for entry in entries {
+        if extension_of(entry.name) != "caddy" { continue }
+        let file = std.path.join(caddy_dir(), entry.name)
+        let content = read_file_for(file, "reading $file")?
+        let name = entry.name[0..entry.name.len() - 6].clone()
+        configs.push(SiteConfig { name, hostnames: extract_hostnames(content) })
+    }
+
+    configs
+}

@@ -1,0 +1,83 @@
+namespace devctl
+
+priv fn round_trips(text: str) -> bool fails { Fault } {
+    let v = yaml_parse(text)?
+    value_eq(yaml_parse(yaml_emit(v))?, v)
+}
+
+test "yaml: reads scalars by the core schema" {
+    let v = yaml_parse("a: 1\nb: true\nc: ~\nd: 1.5\ne: hello\nf: \"3000\"\ng: '8.0'\n")?
+    assert value_eq(v.get("a") ?? .Null, .Int { value: 1 })
+    assert value_eq(v.get("b") ?? .Null, .Bool { value: true })
+    assert (v.get("c") ?? Value.str("x")).is_null()
+    assert value_eq(v.get("d") ?? .Null, .Float { value: 1.5 })
+    assert v.get_str("e") == .Some("hello")
+    assert v.get_str("f") == .Some("3000")
+    assert v.get_str("g") == .Some("8.0")
+}
+
+test "yaml: an empty document is null" {
+    assert yaml_parse("")?.is_null()
+    assert yaml_parse("# only a comment\n")?.is_null()
+}
+
+test "yaml: aliases read as the node they name" {
+    let v = yaml_parse("base: &b\n  image: node\ncopy: *b\n")?
+    assert (v.get_path("copy.image") ?? .Null).as_str() == .Some("node")
+}
+
+test "yaml: refuses malformed input" {
+    let ok: bool = try { let _ = yaml_parse("a: [1, 2\n")?; true } catch { Fault { .. } => false }
+    assert !ok
+}
+
+test "yaml: writes block mappings and sequences the way serde_yaml does" {
+    let v = yaml_parse("{services: [api, db], environment: development, dockerhost: {address: host.docker.internal, interfaceName: docker0}}")?
+    assert yaml_emit(v) == "services:\n- api\n- db\nenvironment: development\ndockerhost:\n  address: host.docker.internal\n  interfaceName: docker0\n"
+}
+
+test "yaml: writes sequences of mappings inline after the dash" {
+    let v = yaml_parse("{afterSwitch: [{name: api, scripts: ['pnpm install']}], start: []}")?
+    assert yaml_emit(v) == "afterSwitch:\n- name: api\n  scripts:\n  - pnpm install\nstart: []\n"
+}
+
+test "yaml: quotes strings a reader would take for something else" {
+    let v = Value.empty_map()
+    v.set("version", Value.str("8.0"))
+    v.set("port", Value.str("3000:3000"))
+    v.set("flag", Value.str("true"))
+    v.set("empty", Value.str(""))
+    v.set("image", Value.str("node:20"))
+    v.set("note", Value.str("it's: here"))
+    assert yaml_emit(v) == "version: '8.0'\nport: 3000:3000\nflag: 'true'\nempty: ''\nimage: node:20\nnote: 'it''s: here'\n"
+    assert round_trips(yaml_emit(v))?
+}
+
+test "yaml: multi-line strings become literal blocks" {
+    let v = Value.empty_map()
+    v.set("strip", Value.str("{\n  \"a\": 1\n}"))
+    v.set("clip", Value.str("one\ntwo\n"))
+    v.set("keep", Value.str("one\n\n"))
+    assert yaml_emit(v) == "strip: |-\n  {\n    \"a\": 1\n  }\nclip: |\n  one\n  two\nkeep: |+\n  one\n\n"
+    let back = yaml_parse(yaml_emit(v))?
+    assert back.get_str("strip") == .Some("{\n  \"a\": 1\n}")
+    assert back.get_str("clip") == .Some("one\ntwo\n")
+    assert back.get_str("keep") == .Some("one\n\n")
+}
+
+test "yaml: nested documents survive a round trip" {
+    assert round_trips("services:\n  api:\n    image: node:20\n    ports:\n      - \"3000:3000\"\n    environment:\n      A: \"1\"\n      B: null\n      C: [1, [2, 3], {d: e}]\n    command: [\"sh\", \"-c\", \"echo hi # not a comment\"]\n  db: {}\n")?
+    assert round_trips("- - a\n  - b\n- []\n- {}\n- 1.5\n- -3\n- ' padded '\n- \"tab\\there\"\n")?
+}
+
+test "yaml: quotes exactly the strings serde_yaml quotes" {
+    let quoted = ["null", "Null", "~", "true", "FALSE", "42", "-7", "+3", "007", "1.5", ".5", "5.", "1e3", "-2.5E-3", "0x1F", "0o17", "0b101", ".inf", "-.INF", ".NaN", ""]
+    for s in quoted {
+        assert yaml_emit(Value.strs([s.clone()])) == "- '$s'\n"
+    }
+    let plain = ["nULL", "yes", "no", "on", "y", "22:22", "192.168.65.2", "3000:3000", "1.2.3", "0x", "0xZZ", "1e", "e3", "+-1", "inf", "nan", "v1", "-", "a: b"]
+    for s in plain {
+        let expected = if s == "-" || s == "a: b" { "- '$s'\n" } else { "- $s\n" }
+        assert yaml_emit(Value.strs([s.clone()])) == expected
+    }
+}

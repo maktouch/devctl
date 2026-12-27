@@ -1,0 +1,330 @@
+/// Boxed tables for `status` and `proxy`, drawn like comfy-table's `UTF8_FULL` preset: cells
+/// may hold several lines and ANSI colors, and a table too wide for the terminal wraps.
+namespace devctl
+
+/// Whether `b` ends a CSI escape sequence (`ESC [ ... final`).
+priv fn is_csi_final(b: u8) -> bool {
+    b >= 64 && b <= 126
+}
+
+/// The end of the escape sequence starting at `i` in `s`, or `i` when none starts there.
+priv fn escape_end(s: str, i: u64) -> u64 {
+    if i + 1 >= s.len() || s.byte(i) != 27 || s.byte(i + 1) != '[' { return i }
+    let j = i + 2
+    while j < s.len() && !is_csi_final(s.byte(j)) { j += 1 }
+    if j < s.len() { j + 1 } else { j }
+}
+
+/// `s` without its ANSI escape sequences.
+pub fn strip_ansi(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    let start: u64 = 0
+    while i < s.len() {
+        let end = escape_end(s, i)
+        if end > i {
+            out.push(s[start..i])
+            i = end
+            start = end
+        } else {
+            i += 1
+        }
+    }
+    out.push(s[start..s.len()])
+    out
+}
+
+/// How many terminal cells `s` takes, escape sequences not counted.
+pub fn visible_width(s: str) -> u64 {
+    std.text.str_width(strip_ansi(s))
+}
+
+/// The byte after the character starting at `i`.
+priv fn char_end(s: str, i: u64) -> u64 {
+    let j = i + 1
+    while j < s.len() && !s.is_char_boundary(j) { j += 1 }
+    j
+}
+
+/// Cuts a word wider than `width` into pieces that fit, escape sequences kept with the text
+/// they precede.
+priv fn break_word(word: str, width: u64) -> Vec<str> {
+    let pieces: Vec<str> = []
+    let cur = ""
+    let cur_w: u64 = 0
+    let i: u64 = 0
+    while i < word.len() {
+        let esc = escape_end(word, i)
+        if esc > i {
+            cur.push(word[i..esc])
+            i = esc
+            continue
+        }
+        let end = char_end(word, i)
+        let w = std.text.str_width(word[i..end])
+        if cur_w > 0 && cur_w + w > width {
+            pieces.push(cur)
+            cur = ""
+            cur_w = 0
+        }
+        cur.push(word[i..end])
+        cur_w += w
+        i = end
+    }
+    pieces.push(cur)
+    pieces
+}
+
+/// Closes a color left open at the end of each line and reopens it on the next, so a wrapped
+/// colored line stays colored without bleeding into the table's borders.
+priv fn carry_styles(lines: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let active = ""
+    for line in lines {
+        let text = "$active$line"
+        let i: u64 = 0
+        while i < line.len() {
+            let end = escape_end(line, i)
+            if end > i {
+                let seq = line[i..end].clone()
+                if seq.ends_with("m") {
+                    active = if seq == "\x1b[0m" || seq == "\x1b[m" { "" } else { seq }
+                }
+                i = end
+            } else {
+                i += 1
+            }
+        }
+        if !active.is_empty() { text.push("\x1b[0m") }
+        out.push(text)
+    }
+    out
+}
+
+/// Wraps one line to `width` cells at spaces, breaking a word only when it alone is too wide.
+pub fn wrap_line(line: str, width: u64) -> Vec<str> {
+    if width == 0 || visible_width(line) <= width { return [line.clone()] }
+
+    let out: Vec<str> = []
+    let cur = ""
+    let cur_w: u64 = 0
+    let cur_has = false
+    for word in line.split(" ") {
+        let w = visible_width(word)
+        if cur_has && cur_w + 1 + w <= width {
+            cur.push(" ")
+            cur.push(word)
+            cur_w += 1 + w
+            continue
+        }
+        if cur_has {
+            out.push(cur)
+            cur = ""
+            cur_w = 0
+            cur_has = false
+        }
+        if w <= width {
+            cur = word.clone()
+            cur_w = w
+            cur_has = true
+            continue
+        }
+        let pieces = break_word(word, width)
+        for k in 0..pieces.len() {
+            if k + 1 < pieces.len() {
+                out.push(pieces[k].clone())
+            } else {
+                cur = pieces[k].clone()
+                cur_w = visible_width(cur)
+                cur_has = true
+            }
+        }
+    }
+    if cur_has { out.push(cur) }
+    carry_styles(out)
+}
+
+/// Column widths that fit `available` cells in total: columns no wider than an even share
+/// keep their natural width, and the rest split what is left.
+pub fn fit_widths(natural: Vec<u64>, available: u64) -> Vec<u64> {
+    let n = natural.len()
+    let widths: Vec<u64> = natural.clone()
+    let total: u64 = 0
+    for w in natural { total += w }
+    if n == 0 || total <= available { return widths }
+
+    let fixed: Vec<bool> = [false for _w in natural]
+    let remaining_space = available
+    let remaining_cols = n
+    let changed = true
+    while changed && remaining_cols > 0 {
+        changed = false
+        let share = remaining_space / remaining_cols
+        for c in 0..n {
+            if !fixed[c] && natural[c] <= share {
+                fixed[c] = true
+                changed = true
+                remaining_space -= natural[c]
+                remaining_cols -= 1
+            }
+        }
+    }
+    if remaining_cols > 0 {
+        let share = remaining_space / remaining_cols
+        let extra = remaining_space % remaining_cols
+        for c in 0..n {
+            if fixed[c] { continue }
+            let w = share
+            if extra > 0 {
+                w += 1
+                extra -= 1
+            }
+            widths[c] = if w == 0 { 1 } else { w }
+        }
+    }
+    widths
+}
+
+/// The glyphs of one horizontal border.
+priv struct Rule {
+    left: str,
+    fill: str,
+    mid: str,
+    right: str,
+}
+
+priv const TOP_RULE: Rule = Rule { left: "┌", fill: "─", mid: "┬", right: "┐" }
+priv const HEADER_RULE: Rule = Rule { left: "╞", fill: "═", mid: "╪", right: "╡" }
+priv const ROW_RULE: Rule = Rule { left: "├", fill: "╌", mid: "┼", right: "┤" }
+priv const BOTTOM_RULE: Rule = Rule { left: "└", fill: "─", mid: "┴", right: "┘" }
+
+priv fn rule(glyphs: Rule, widths: Vec<u64>) -> str {
+    let out = glyphs.left.clone()
+    for c in 0..widths.len() {
+        if c > 0 { out.push(glyphs.mid) }
+        out.push(std.text.repeat(glyphs.fill, widths[c] + 2))
+    }
+    out.push(glyphs.right)
+    out
+}
+
+/// The lines of each cell of `row`, wrapped to its column.
+priv fn layout_row(row: Vec<str>, widths: Vec<u64>, wrap: bool) -> Vec<Vec<str>> {
+    let cells: Vec<Vec<str>> = []
+    for c in 0..widths.len() {
+        let lines: Vec<str> = []
+        if c < row.len() {
+            for line in row[c].split("\n") {
+                if wrap {
+                    for piece in wrap_line(line, widths[c]) { lines.push(piece.clone()) }
+                } else {
+                    lines.push(line.clone())
+                }
+            }
+        }
+        cells.push(lines)
+    }
+    cells
+}
+
+priv fn push_row(mut out: str, cells: Vec<Vec<str>>, widths: Vec<u64>) {
+    let height: u64 = 1
+    for cell in cells {
+        if cell.len() > height { height = cell.len() }
+    }
+    for l in 0..height {
+        out.push("│")
+        for c in 0..widths.len() {
+            if c > 0 { out.push("┆") }
+            let text = if l < cells[c].len() { cells[c][l].clone() } else { "" }
+            let width = visible_width(text)
+            out.push(" ")
+            out.push(text)
+            if width < widths[c] { out.push(std.text.repeat(" ", widths[c] - width)) }
+            out.push(" ")
+        }
+        out.push("│\n")
+    }
+}
+
+/// Draws `rows` under `header`. With a `max_width`, a table that would be wider wraps its
+/// cells to fit.
+pub fn render_table(header: Vec<str>, rows: Vec<Vec<str>>, max_width: Option<u64>) -> str {
+    let n = header.len()
+    let natural: Vec<u64> = [visible_width(h) for h in header]
+    for row in rows {
+        for c in 0..n {
+            if c >= row.len() { continue }
+            for line in row[c].split("\n") {
+                let w = visible_width(line)
+                if w > natural[c] { natural[c] = w }
+            }
+        }
+    }
+
+    let widths = natural.clone()
+    let wrap = false
+    if max_width is .Some(limit) {
+        let chrome = 3 * n + 1
+        let total: u64 = chrome
+        for w in natural { total += w }
+        if total > limit {
+            let available = if limit > chrome + n { limit - chrome } else { n }
+            widths = fit_widths(natural, available)
+            wrap = true
+        }
+    }
+
+    let head = layout_row(header, widths, wrap)
+    let body: Vec<Vec<Vec<str>>> = [layout_row(row, widths, wrap) for row in rows]
+    if wrap {
+        // Wrapping rarely fills a column exactly: each takes the width of its longest line.
+        for c in 0..n {
+            let widest: u64 = 1
+            for line in head[c] {
+                let w = visible_width(line)
+                if w > widest { widest = w }
+            }
+            for cells in body {
+                for line in cells[c] {
+                    let w = visible_width(line)
+                    if w > widest { widest = w }
+                }
+            }
+            widths[c] = widest
+        }
+    }
+
+    let out = rule(TOP_RULE, widths)
+    out.push("\n")
+    push_row(mut out, head, widths)
+    out.push(rule(HEADER_RULE, widths))
+    out.push("\n")
+    for r in 0..body.len() {
+        if r > 0 {
+            out.push(rule(ROW_RULE, widths))
+            out.push("\n")
+        }
+        push_row(mut out, body[r], widths)
+    }
+    out.push(rule(BOTTOM_RULE, widths))
+    out
+}
+
+/// The width of the terminal on file descriptor `fd`, when it is one.
+pub fn terminal_width(fd: i32) -> Option<u64> needs { std.sys.Stdio, std.sys.Tty } {
+    if !std.sys.Stdio.is_tty(fd) { return .None }
+    let handle = std.os.from_raw(fd)
+    defer { let _ = std.os.into_raw(move handle) }
+    let size = std.sys.Tty.winsize(handle) catch { std.sys.IoError { .. } => return .None }
+    if size.cols == 0 { .None } else { .Some(size.cols.to_u64()) }
+}
+
+/// The height of the terminal on file descriptor `fd`, when it is one.
+pub fn terminal_height(fd: i32) -> Option<u64> needs { std.sys.Stdio, std.sys.Tty } {
+    if !std.sys.Stdio.is_tty(fd) { return .None }
+    let handle = std.os.from_raw(fd)
+    defer { let _ = std.os.into_raw(move handle) }
+    let size = std.sys.Tty.winsize(handle) catch { std.sys.IoError { .. } => return .None }
+    if size.rows == 0 { .None } else { .Some(size.rows.to_u64()) }
+}

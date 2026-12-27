@@ -1,0 +1,267 @@
+/// devctl: easily start developing in monorepos with docker-compose.
+namespace devctl
+
+@derive(cli.Command, Copy)
+pub struct MergeFlags {
+    @cli.Command(help: "Keep other running devctl projects alive (default)", conflicts: "no_merge")
+    pub merge: bool = false,
+    @cli.Command(help: "Tear down other running devctl projects first")
+    pub no_merge: bool = false,
+}
+
+@derive(cli.Command)
+pub enum ProxyAction {
+    /// With no subcommand, `devctl proxy` shows the proxy's status.
+    @cli.Command(root: true)
+    Status,
+    @cli.Command(help: "Add a Caddyfile site configuration")
+    Add {
+        @cli.Command(short: "f", help: "Path to a Caddyfile snippet")
+        file: Option<str>,
+        @cli.Command(short: "n", help: "Override the derived config name")
+        name: Option<str>,
+        @cli.Command(help: "Skip reloading Caddy after adding")
+        no_reload: bool,
+    },
+    @cli.Command(help: "Remove a site configuration by name")
+    Remove {
+        @cli.Command(positional: true, help: "The site config name (usually the primary hostname)")
+        name: str,
+        @cli.Command(help: "Skip reloading Caddy after removing")
+        no_reload: bool,
+    },
+    @cli.Command(help: "Start the Caddy reverse proxy daemon")
+    Start,
+    @cli.Command(help: "Stop the Caddy reverse proxy daemon")
+    Stop,
+    @cli.Command(help: "Reload Caddy config (regenerates master Caddyfile)")
+    Reload,
+}
+
+@derive(cli.Command)
+pub enum Action {
+    @cli.Command(help: "Initialize projects and services for devctl")
+    Init,
+    @cli.Command(hidden: true, help: "Compile docker-compose.yaml and .env files from service configurations")
+    Compile,
+    @cli.Command(help: "Switch services and/or environment")
+    Switch { merge: MergeFlags },
+    @cli.Command(hidden: true, help: "Interactively pick services and environment (used by switch)")
+    SwitchCurrent,
+    @cli.Command(hidden: true, help: "Re-pick services/environment and recompile")
+    SwitchEnv,
+    @cli.Command(help: "Builds, creates, starts, and attaches to containers for a service")
+    Up { merge: MergeFlags },
+    @cli.Command(help: "Stops containers and removes containers, networks, volumes, and images created by \"up\"")
+    Down { options: DownOptions },
+    @cli.Command(help: "Execute a command in a running container")
+    Exec { options: ExecOptions },
+    @cli.Command(help: "View output from containers")
+    Logs { options: LogsOptions },
+    @cli.Command(help: "Run a one-off command on a service")
+    Run { options: RunOptions },
+    @cli.Command(help: "Output information about the current settings")
+    Status,
+    @cli.Command(help: "Manage the local Caddy reverse proxy")
+    Proxy { action: ProxyAction },
+}
+
+@derive(cli.Command)
+@cli.Command(name: "devctl", about: "Easily start developing in monorepos with docker-compose", version: "devctl 10.0.0")
+pub struct Cli {
+    @cli.Command(help: "Run against this git worktree instead of redirecting to the main checkout")
+    pub force_in_worktree: bool = false,
+    pub command: Action,
+}
+
+/// The first words devctl handles itself; any other first word names a custom command.
+pub const BUILTIN_COMMANDS: [str; 13] = [
+    "init", "compile", "switch", "switch-current", "switch-env", "up", "down", "exec", "logs", "run", "status", "proxy", "help",
+]
+
+pub struct ExternalCommand {
+    pub id: str,
+    /// Everything after the command's name, untouched.
+    pub args: Vec<str>,
+}
+
+/// The custom command `args` names, when its first word is not a flag or a built-in.
+pub fn external_command(args: Vec<str>) -> Option<ExternalCommand> {
+    for i in 0..args.len() {
+        let word = args[i]
+        if word == FORCE_IN_WORKTREE_FLAG { continue }
+        if word.starts_with("-") { return .None }
+        for builtin in BUILTIN_COMMANDS {
+            if builtin == word { return .None }
+        }
+        let rest: Vec<str> = []
+        for j in (i + 1)..args.len() { rest.push(args[j].clone()) }
+        return .Some(ExternalCommand { id: word.clone(), args: rest })
+    }
+    .None
+}
+
+/// `devctl help [command...]` reads as `devctl [command...] --help`.
+pub fn rewrite_help(args: Vec<str>) -> Vec<str> {
+    let first: Option<u64> = .None
+    for i in 0..args.len() {
+        if args[i] == FORCE_IN_WORKTREE_FLAG { continue }
+        if args[i] == "help" { first = .Some(i) }
+        break
+    }
+    let .Some(at) = first else { return args.clone() }
+    let out: Vec<str> = []
+    for i in 0..args.len() {
+        if i != at { out.push(args[i].clone()) }
+    }
+    out.push("--help")
+    out
+}
+
+/// Whether `args` ask for a help page rather than a command.
+pub fn wants_help(args: Vec<str>) -> bool {
+    if args.is_empty() { return true }
+    for arg in args {
+        if arg == "-h" || arg == "--help" { return true }
+    }
+    false
+}
+
+/// The `Custom commands:` block shown after the built-in help, when the project defines any.
+pub fn custom_commands_help(commands: Vec<CommandEntry>) -> Option<str> {
+    if commands.is_empty() { return .None }
+    let help = "Custom commands:"
+    for command in commands {
+        let name = command.name.clone()
+        while name.len() < 18 { name.push(" ") }
+        help.push("\n  $name ${command.description ?? ""}")
+    }
+    .Some(help.trim_end().clone())
+}
+
+priv fn project_commands_help() -> Option<str> needs { Sys } {
+    let cwd = current_dir() catch { Fault { .. } => return .None }
+    let .Some(project) = get_project_config(cwd, LoadOptions { force_in_worktree: .None, quiet: true }) else { return .None }
+    custom_commands_help(project.commands)
+}
+
+/// The subcommand that was given none of the operands it cannot run without.
+pub fn missing_operands(command: Action) -> Option<str> {
+    match command {
+        .Exec { options } => if options.rest.is_empty() { .Some("exec") } else { .None },
+        .Run { options } => if options.rest.is_empty() { .Some("run") } else { .None },
+        _ => .None,
+    }
+}
+
+priv fn load_project() -> Project needs { Sys } fails { Fault } {
+    let cwd = current_dir()?
+    let .Some(project) = get_project_config(cwd, LoadOptions {}) else {
+        fail fault("Could not load project configuration. Make sure .devctl.yaml exists.")
+    }
+    project
+}
+
+priv fn dispatch(move command: Action) needs { Sys } fails { Fault } {
+    match command {
+        .Init => run_init()?,
+        .Compile => run_compile(load_project()?)?,
+        .Switch { merge } => run_switch(load_project()?, !merge.no_merge)?,
+        .SwitchCurrent => run_switch_current(load_project()?)?,
+        .SwitchEnv => run_switch_env(load_project()?)?,
+        .Up { merge } => run_up(load_project()?, !merge.no_merge)?,
+        .Down { options } => run_down(load_project()?, options)?,
+        .Exec { options } => run_exec(load_project()?, options)?,
+        .Logs { options } => run_logs(load_project()?, options)?,
+        .Run { options } => run_run(load_project()?, options)?,
+        .Status => run_status(load_project()?),
+        .Proxy { action } => match action {
+            .Status => run_proxy_status()?,
+            .Add { file, name, no_reload } => run_proxy_add(file, name, !no_reload)?,
+            .Remove { name, no_reload } => run_proxy_remove(name, !no_reload)?,
+            .Start => run_proxy_start()?,
+            .Stop => run_proxy_stop()?,
+            .Reload => run_proxy_reload()?,
+        },
+    }
+}
+
+/// Reports a failed command the way devctl always has, and gives the exit status for it.
+priv fn report_fault(message: str) -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    warn("${red("Error:")} $message")
+    1
+}
+
+priv fn run_external(external: ExternalCommand) -> u8 needs { Sys } {
+    try { run_custom_command(external.id, external.args)?; 0 } catch {
+        Fault { message } => report_fault(message),
+    }
+}
+
+priv fn run_builtin(move command: Action) -> u8 needs { Sys } {
+    try { dispatch(move command)?; 0 } catch {
+        Fault { message } => report_fault(message),
+    }
+}
+
+/// The parsed command line, or the exit status when parsing ended the run (help, version, or a
+/// usage error, each already printed).
+priv fn parse_cli(args: Vec<str>, after_help: Option<str>) -> Result<Cli, u8> needs { std.sys.Stdio } {
+    let spec = cli.describe<Cli>("devctl")
+    if after_help is .Some(text) { spec = cli.with_after_help(spec, text) }
+
+    // No arguments at all: show the help page as a usage error.
+    if args.is_empty() {
+        let page = try { let _ = cli.parse_spec<Cli>(move spec, ["--help"])?; "" } catch { u => cli.show(u) }
+        std.sys.Stdio.eprintln(page.trim_end())
+        return .Err(2)
+    }
+
+    try { .Ok(cli.parse_spec<Cli>(move spec, args)?) } catch { u => .Err(cli.report(u)) }
+}
+
+priv fn host_main(raw: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Tty, std.sys.Net } {
+    let flagged = raw.contains(FORCE_IN_WORKTREE_FLAG)
+
+    if external_command(raw) is .Some(found) {
+        // Custom commands get their arguments raw, less the worktree flag wherever it sits.
+        let external = ExternalCommand { id: found.id.clone(), args: extract_force_in_worktree_flag(found.args).argv }
+        return if flagged {
+            provide { Session.Forced } { run_external(external) }
+        } else {
+            provide { Session.FromEnv } { run_external(external) }
+        }
+    }
+
+    let args = rewrite_help(raw)
+    let after_help: Option<str> = .None
+    if wants_help(args) {
+        after_help = if flagged {
+            provide { Session.Forced } { project_commands_help() }
+        } else {
+            provide { Session.FromEnv } { project_commands_help() }
+        }
+    }
+
+    let parsed = match parse_cli(args, after_help) {
+        .Ok(parsed) => parsed,
+        .Err(code) => return code,
+    }
+    let Cli { force_in_worktree, command } = move parsed
+
+    if missing_operands(command) is .Some(name) {
+        std.sys.Stdio.eprintln("error: the following required arguments were not provided:\n  <REST>...\n\nUsage: devctl $name <REST>...\n\nFor more information, try '--help'.")
+        return 2
+    }
+
+    // Nested invocations and custom command handlers inherit the choice.
+    if force_in_worktree {
+        provide { Session.Forced } { run_builtin(move command) }
+    } else {
+        provide { Session.FromEnv } { run_builtin(move command) }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } { host_main(std.os.args()) }
+}

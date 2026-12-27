@@ -1,0 +1,228 @@
+/// The dynamic value devctl's YAML and JSON documents share. Mappings keep the order their keys
+/// were written in, and a key is any scalar, as in YAML.
+namespace devctl
+
+pub enum Value {
+    Null,
+    Bool { value: bool },
+    Int { value: i64 },
+    Float { value: f64 },
+    Str { value: str },
+    Seq { items: Vec<Value> },
+    Map { entries: Vec<Entry> },
+}
+
+pub struct Entry {
+    pub key: Value,
+    pub value: Value,
+}
+
+pub fn Value.str(s: str) -> Value {
+    .Str { value: s.clone() }
+}
+
+pub fn Value.empty_map() -> Value {
+    .Map { entries: [] }
+}
+
+pub fn Value.strs(items: Vec<str>) -> Value {
+    let out: Vec<Value> = []
+    for item in items { out.push(Value.str(item)) }
+    .Seq { items: out }
+}
+
+pub fn Value.is_null(v: Value) -> bool {
+    v is .Null
+}
+
+pub fn Value.is_map(v: Value) -> bool {
+    v is .Map { .. }
+}
+
+pub fn Value.as_str(v: Value) -> Option<str> {
+    match v {
+        .Str { value } => .Some(value.clone()),
+        _ => .None,
+    }
+}
+
+pub fn Value.as_bool(v: Value) -> Option<bool> {
+    match v {
+        .Bool { value } => .Some(value),
+        _ => .None,
+    }
+}
+
+/// A non-negative integer, as `serde_yaml::Value::as_u64` reads one.
+pub fn Value.as_u64(v: Value) -> Option<u64> {
+    match v {
+        .Int { value } => if value >= 0 { .Some(value.to_u64()) } else { .None },
+        _ => .None,
+    }
+}
+
+/// The value under the string key `key` of a mapping; `.None` for a miss or a non-mapping.
+pub fn Value.get(v: Value, key: str) -> Option<Value> {
+    match v {
+        .Map { entries } => {
+            for e in entries {
+                if e.key is .Str { value } {
+                    if value == key { return .Some(e.value.clone()) }
+                }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+/// The string under `key`, when there is one.
+pub fn Value.get_str(v: Value, key: str) -> Option<str> {
+    match v.get(key) {
+        .Some(found) => found.as_str(),
+        .None => .None,
+    }
+}
+
+/// Dotted-path lookup (`proxy.ssl.key`), like lodash `get`.
+pub fn Value.get_path(v: Value, path: str) -> Option<Value> {
+    let cur: Value = v.clone()
+    for part in path.split(".") {
+        match cur.get(part) {
+            .Some(next) => { cur = next },
+            .None => return .None,
+        }
+    }
+    .Some(cur)
+}
+
+/// The items of a sequence; empty for anything else.
+pub fn Value.items(v: Value) -> Vec<Value> {
+    match v {
+        .Seq { items } => items.clone(),
+        _ => [],
+    }
+}
+
+/// The values of a mapping in order; empty for anything else.
+pub fn Value.map_values(v: Value) -> Vec<Value> {
+    match v {
+        .Map { entries } => {
+            let out: Vec<Value> = []
+            for e in entries { out.push(e.value.clone()) }
+            out
+        },
+        _ => [],
+    }
+}
+
+/// The entries of a mapping in order; empty for anything else.
+pub fn Value.entries(v: Value) -> Vec<Entry> {
+    match v {
+        .Map { entries } => entries.clone(),
+        _ => [],
+    }
+}
+
+/// Sets `key` on a mapping, replacing an existing entry in place and appending a new one. A
+/// value that is not a mapping becomes one first.
+pub fn Value.set(mut v: Value, key: str, move value: Value) {
+    v.set_key(Value.str(key), move value)
+}
+
+/// `set` for a key that is any scalar.
+pub fn Value.set_key(mut v: Value, move key: Value, move value: Value) {
+    let entries: Vec<Entry> = match v {
+        .Map { entries } => entries.clone(),
+        _ => [],
+    }
+    let at = find_key(entries, key)
+    if at < entries.len() {
+        entries[at].value = value
+    } else {
+        entries.push(Entry { key, value })
+    }
+    v = .Map { entries }
+}
+
+priv fn find_key(entries: Vec<Entry>, key: Value) -> u64 {
+    for i in 0..entries.len() {
+        if value_eq(entries[i].key, key) { return i }
+    }
+    entries.len()
+}
+
+/// Structural equality. Mappings compare without regard to key order, as `serde_yaml` and
+/// `serde_json` mappings do.
+pub fn value_eq(a: Value, b: Value) -> bool {
+    match (a, b) {
+        (.Null, .Null) => true,
+        (.Bool { value: x }, .Bool { value: y }) => x == y,
+        (.Int { value: x }, .Int { value: y }) => x == y,
+        (.Float { value: x }, .Float { value: y }) => x == y,
+        (.Str { value: x }, .Str { value: y }) => x == y,
+        (.Seq { items: x }, .Seq { items: y }) => {
+            if x.len() != y.len() { return false }
+            for i in 0..x.len() {
+                if !value_eq(x[i], y[i]) { return false }
+            }
+            true
+        },
+        (.Map { entries: x }, .Map { entries: y }) => {
+            if x.len() != y.len() { return false }
+            for e in x {
+                let at = find_key(y, e.key)
+                if at == y.len() { return false }
+                if !value_eq(e.value, y[at].value) { return false }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+/// The text of a scalar as devctl prints one into a command line or a URL: strings verbatim,
+/// numbers and booleans in their plain form, and nothing for null, a sequence or a mapping.
+pub fn scalar_to_string(v: Value) -> str {
+    match v {
+        .Str { value } => value.clone(),
+        .Int { value } => "$value",
+        .Float { value } => format_float(value),
+        .Bool { value } => if value { "true" } else { "false" },
+        _ => "",
+    }
+}
+
+/// A float in its shortest form that reads back as a float (`1.0`, not `1`).
+pub fn format_float(x: f64) -> str {
+    let s: str = ""
+    std.text.push_f64_shortest(mut s, x)
+    if !s.contains(".") && !s.contains("e") && !s.contains("n") && !s.contains("i") { s.push(".0") }
+    s
+}
+
+/// Deep merge mirroring the `deepmerge` npm package defaults: mappings merge recursively,
+/// sequences are concatenated, and anything else is replaced by the source value.
+pub fn deep_merge(target: Value, source: Value) -> Value {
+    match (target, source) {
+        (.Map { entries: t }, .Map { entries: s }) => {
+            let out: Vec<Entry> = t.clone()
+            for e in s {
+                let at = find_key(out, e.key)
+                if at < out.len() {
+                    let merged = deep_merge(out[at].value, e.value)
+                    out[at].value = merged
+                } else {
+                    out.push(e.clone())
+                }
+            }
+            .Map { entries: out }
+        },
+        (.Seq { items: t }, .Seq { items: s }) => {
+            let out: Vec<Value> = t.clone()
+            for item in s { out.push(item.clone()) }
+            .Seq { items: out }
+        },
+        _ => source.clone(),
+    }
+}

@@ -1,0 +1,22 @@
+/// devctl's one error: a message for the user, printed after `Error:`.
+namespace devctl
+
+@derive(std.Eq)
+pub struct Fault {
+    pub message: str,
+}
+
+impl std.Show for Fault {
+    fn show(x: Self, mut s: str) {
+        s.push(x.message)
+    }
+}
+
+pub fn fault(message: str) -> Fault {
+    Fault { message: message.clone() }
+}
+
+/// The message for a failed file or process operation, like `std::io::Error` prints one.
+pub fn io_message(err: std.sys.IoError) -> str {
+    if err.path.is_empty() { err.kind.message() } else { "${err.kind.message()}: ${err.path}" }
+}

@@ -1,0 +1,9 @@
+/// devctl: easily start developing in monorepos with docker-compose.
+Package {
+    name: "devctl"
+    version: "10.0.0"
+    src: "src"
+    entry: "devctl.main"
+    deps: [Dep { name: "yaml", source: .Blood }]
+    toolchain: "0.0.25"
+}

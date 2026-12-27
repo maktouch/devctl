@@ -1,0 +1,125 @@
+namespace devctl
+
+fn parse_line(line: str) -> Cli fails { cli.Usage } {
+    cli.parse_spec<Cli>(cli.describe<Cli>("devctl"), line.split(" "))?
+}
+
+/// What a command line that stops parsing prints, behind its exit status.
+fn stops_with(line: str) -> str {
+    try { let _ = parse_line(line)?; "parsed" } catch { u => "${u.code} ${u.message}" }
+}
+
+test "cli: the version flag reports the package version" {
+    assert stops_with("--version") == "0 devctl $VERSION\n"
+    provide { std.sys.Host } {
+        let manifest = std.sys.Fs.read_text("package.blood")?
+        assert manifest.contains("version: \"$VERSION\"")
+    }
+}
+
+test "cli: help lists the public commands and hides the internal ones" {
+    let help = stops_with("--help")
+    assert help.starts_with("0 Easily start developing in monorepos with docker-compose\n\nUsage: devctl [OPTIONS] <COMMAND>\n")
+    for name in ["init", "switch", "up", "down", "exec", "logs", "run", "status", "proxy"] {
+        assert help.contains("\n  $name ")
+    }
+    for hidden in ["compile", "switch-current", "switch-env"] {
+        assert !help.contains("\n  $hidden ")
+    }
+    assert help.contains("--force-in-worktree")
+}
+
+test "cli: hidden commands still parse" {
+    assert parse_line("compile")?.command is .Compile
+    assert parse_line("switch-current")?.command is .SwitchCurrent
+    assert parse_line("switch-env")?.command is .SwitchEnv
+}
+
+test "cli: the worktree flag is accepted before or after the command" {
+    assert parse_line("--force-in-worktree status")?.force_in_worktree
+    assert parse_line("status --force-in-worktree")?.force_in_worktree
+    assert !parse_line("status")?.force_in_worktree
+}
+
+test "cli: merge and no-merge cannot be combined" {
+    let .Up { merge } = parse_line("up --no-merge")?.command else { fail cli.refuse("not up") }
+    assert merge.no_merge && !merge.merge
+    let .Switch { merge: kept } = parse_line("switch")?.command else { fail cli.refuse("not switch") }
+    assert !kept.no_merge
+    assert stops_with("up --merge --no-merge").starts_with("2 ")
+}
+
+test "cli: exec keeps everything after the service for the container" {
+    let .Exec { options } = parse_line("exec -d -T -e A=1 -e B=2 -u root --index 2 -w /app --privileged web sh -c ls --foo -d")?.command else {
+        fail cli.refuse("not exec")
+    }
+    assert exec_args(options) == ["exec", "-d", "--privileged", "-u", "root", "--index=2", "-T", "-e", "A=1", "-e", "B=2", "-w", "/app", "web", "sh", "-c", "ls", "--foo", "-d"]
+}
+
+test "cli: logs and run turn their flags into compose arguments" {
+    let .Logs { options: logs } = parse_line("logs -f -t --tail 50 --no-color api db")?.command else { fail cli.refuse("not logs") }
+    assert logs_args(logs) == ["logs", "-f", "-t", "--tail=50", "--no-color", "api", "db"]
+
+    let .Run { options: run } = parse_line("run -d --name n --entrypoint e -e A=1 -l x=y -u u --no-deps --rm -p 1:1 --service-ports --use-aliases -v a:b -T -w /w web echo -n hi")?.command else {
+        fail cli.refuse("not run")
+    }
+    assert run_args(run) == ["run", "-d", "--name", "n", "--entrypoint", "e", "-u", "u", "--no-deps", "--rm", "--service-ports", "--use-aliases", "-T", "-w", "/w", "-e", "A=1", "-l", "x=y", "-p", "1:1", "-v", "a:b", "web", "echo", "-n", "hi"]
+}
+
+test "cli: exec and run without operands are reported as missing them" {
+    assert missing_operands(parse_line("exec")?.command) == .Some("exec")
+    assert missing_operands(parse_line("run -d")?.command) == .Some("run")
+    assert missing_operands(parse_line("run web")?.command) is .None
+    assert missing_operands(parse_line("logs")?.command) is .None
+}
+
+test "cli: proxy alone shows status and its subcommands parse" {
+    let .Proxy { action } = parse_line("proxy")?.command else { fail cli.refuse("not proxy") }
+    assert action is .Status
+    let .Proxy { action: add } = parse_line("proxy add -f site.caddy -n app --no-reload")?.command else { fail cli.refuse("not proxy") }
+    let .Add { file, name, no_reload } = add else { fail cli.refuse("not add") }
+    assert file == .Some("site.caddy") && name == .Some("app") && no_reload
+    let .Proxy { action: remove } = parse_line("proxy remove app")?.command else { fail cli.refuse("not proxy") }
+    let .Remove { name: gone, no_reload: quiet } = remove else { fail cli.refuse("not remove") }
+    assert gone == "app" && !quiet
+    assert stops_with("proxy remove").starts_with("2 ")
+}
+
+test "cli: down takes all and force" {
+    let .Down { options } = parse_line("down --all --force")?.command else { fail cli.refuse("not down") }
+    assert options.all && options.force
+}
+
+test "cli: a first word that is no built-in names a custom command" {
+    let .Some(found) = external_command(["deploy", "--fast", "--force-in-worktree", "x"]) else { fail fault("not external") }
+    assert found.id == "deploy"
+    assert found.args == ["--fast", "--force-in-worktree", "x"]
+
+    let .Some(after_flag) = external_command(["--force-in-worktree", "deploy"]) else { fail fault("not external") }
+    assert after_flag.id == "deploy" && after_flag.args.is_empty()
+
+    assert external_command(["up", "--merge"]) is .None
+    assert external_command(["help", "deploy"]) is .None
+    assert external_command(["--help"]) is .None
+    assert external_command(["--bogus", "deploy"]) is .None
+    assert external_command([]) is .None
+}
+
+test "cli: the help command reads as the help flag" {
+    assert rewrite_help(["help"]) == ["--help"]
+    assert rewrite_help(["help", "exec"]) == ["exec", "--help"]
+    assert rewrite_help(["--force-in-worktree", "help", "proxy", "add"]) == ["--force-in-worktree", "proxy", "add", "--help"]
+    assert rewrite_help(["exec", "web", "help"]) == ["exec", "web", "help"]
+    assert wants_help([]) && wants_help(["up", "-h"]) && wants_help(rewrite_help(["help"]))
+    assert !wants_help(["up"])
+}
+
+test "cli: custom commands are listed after the built-in help" {
+    assert custom_commands_help([]) is .None
+    let listed = custom_commands_help([
+        CommandEntry { name: "dev", description: .Some("Run the dev server"), handler: "./dev.sh" },
+        CommandEntry { name: "a-rather-long-command-name", handler: "x" },
+        CommandEntry { name: "bare", handler: "y" },
+    ])
+    assert listed == .Some("Custom commands:\n  dev                Run the dev server\n  a-rather-long-command-name \n  bare")
+}

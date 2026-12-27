@@ -1,0 +1,32 @@
+namespace devctl
+
+test "init: offers the four database presets" {
+    let names: Vec<str> = [db.name.clone() for db in databases()]
+    assert names == ["mongo", "mysql", "postgres", "redis"]
+    assert databases()[3].env.is_empty()
+    assert databases()[2].default_port == 5432
+}
+
+test "init: renders a service devconfig with its credentials" {
+    let rendered = render_devconfig("mysql", "8.0", 3306, "/var/lib/mysql", [("MYSQL_USER", "dev-user"), ("MYSQL_PASSWORD", "pw")])
+    assert rendered == "compose:\n  default:\n    mysql:\n      image: \"mysql:8.0\"\n      ports:\n        - \"3306:3306\"\n      volumes:\n        - ./.devctl/data/mysql:/var/lib/mysql\n      restart: always\n      environment:\n        MYSQL_USER: \"dev-user\"\n        MYSQL_PASSWORD: \"pw\"\n"
+}
+
+test "init: renders an empty environment and no volume when there is nothing to mount" {
+    let rendered = render_devconfig("redis", "7-alpine", 6379, "", [])
+    assert rendered == "compose:\n  default:\n    redis:\n      image: \"redis:7-alpine\"\n      ports:\n        - \"6379:6379\"\n      restart: always\n      environment: {}\n"
+}
+
+test "init: the generated project file loads as a devctl project" {
+    let text = render_devctl_yaml([GeneratedService { database: "redis", version: "7-alpine", target: ".devctl/redis/.devconfig.yaml", target_dir: ".devctl/redis" }])
+    assert text.starts_with("services:\n  - name: \"redis\"\n    path: \".devctl/redis\"\n    description: \"7-alpine\"\n    notes: \"Check .devctl/redis/.devconfig.yaml for credentials and configuration\"\n")
+    let doc = yaml_parse(text)?
+    assert (doc.get("services") ?? Value.Null).items().len() == 1
+    assert (doc.get("environment") ?? Value.Null).items()[0].get_str("name") == .Some("dev")
+}
+
+test "switch: writes the current file compile reads back" {
+    let selection = Selection { services: ["web", "db"], environment: "staging" }
+    assert current_document(selection, get_docker_host()) == "services:\n- web\n- db\nenvironment: staging\ndockerhost:\n  address: host.docker.internal\n  interfaceName: docker0\n"
+    assert current_document(selection, Value.str("")) == "services:\n- web\n- db\nenvironment: staging\ndockerhost: ''\n"
+}

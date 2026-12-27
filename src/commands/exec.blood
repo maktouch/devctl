@@ -1,0 +1,59 @@
+/// Execute a command in a running container.
+namespace devctl
+
+@derive(cli.Command)
+pub struct ExecOptions {
+    @cli.Command(short: "d", help: "Detached mode: Run command in the background")
+    pub detach: bool = false,
+    @cli.Command(help: "Give extended privileges to the process")
+    pub privileged: bool = false,
+    @cli.Command(short: "u", help: "Run the command as this user")
+    pub user: Option<str> = .None,
+    @cli.Command(help: "Index of the container if there are multiple instances")
+    pub index: Option<u32> = .None,
+    @cli.Command(short: "e", long: "env", help: "Set environment variables")
+    pub env: Vec<str> = [],
+    @cli.Command(short: "w", help: "Path to workdir directory for this command")
+    pub workdir: Option<str> = .None,
+    @cli.Command(short: "T", long: "no-TTY", help: "Disable pseudo-tty allocation")
+    pub no_tty: bool = false,
+    /// service name, command, and any extra args
+    @cli.Command(positional: true, trailing_var_arg: true, allow_hyphen_values: true, help: "Service name, command to execute, and its arguments")
+    pub rest: Vec<str> = [],
+}
+
+/// The `docker compose` arguments `devctl exec` stands for.
+pub fn exec_args(options: ExecOptions) -> Vec<str> {
+    let cmd: Vec<str> = ["exec"]
+
+    if options.detach { cmd.push("-d") }
+    if options.privileged { cmd.push("--privileged") }
+    if options.user is .Some(user) {
+        cmd.push("-u")
+        cmd.push(user.clone())
+    }
+    if options.index is .Some(index) { cmd.push("--index=$index") }
+    if options.no_tty { cmd.push("-T") }
+    for env in options.env {
+        cmd.push("-e")
+        cmd.push(env.clone())
+    }
+    if options.workdir is .Some(workdir) {
+        cmd.push("-w")
+        cmd.push(workdir.clone())
+    }
+
+    for arg in options.rest { cmd.push(arg.clone()) }
+    cmd
+}
+
+pub fn run_exec(project: Project, options: ExecOptions) needs { std.sys.Fs, std.sys.Env, std.sys.Process, Session } fails { Fault } {
+    if options.rest.len() < 2 {
+        fail fault("Usage: devctl exec [flags] <service> <command> [args...]")
+    }
+    if !path_exists(project.paths.compose) {
+        fail fault("No docker-compose file found. Run compile or switch first.")
+    }
+
+    compose_interactive(project.paths.compose, exec_args(options))?
+}

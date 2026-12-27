@@ -1,0 +1,222 @@
+/// Custom commands: the ones a project declares under `commands:` in `.devctl.yaml`, resolved
+/// and run when the command line names no built-in.
+namespace devctl
+
+pub const FORCE_IN_WORKTREE_FLAG: str = "--force-in-worktree"
+
+@derive(std.Eq)
+pub struct ForceFlagResult {
+    /// argv with every occurrence of the flag removed
+    pub argv: Vec<str>,
+    /// true when the flag was present at least once
+    pub forced: bool,
+}
+
+/// Custom commands run before any flag parsing, so the flag has to be picked out of the raw
+/// argv by hand and must not leak through to the handler.
+pub fn extract_force_in_worktree_flag(argv: Vec<str>) -> ForceFlagResult {
+    let filtered: Vec<str> = []
+    for arg in argv {
+        if arg != FORCE_IN_WORKTREE_FLAG { filtered.push(arg.clone()) }
+    }
+    let forced = filtered.len() != argv.len()
+    ForceFlagResult { argv: filtered, forced }
+}
+
+@derive(std.Eq)
+pub struct ResolvedHandler {
+    pub path: str,
+    pub exists: bool,
+    pub is_module: bool,
+}
+
+@derive(std.Eq)
+pub struct ResolvedLocation {
+    pub cwd: str,
+    pub handler: ResolvedHandler,
+    /// true when the invoking checkout lacked the handler and the shared one was used
+    pub fell_back_to_shared: bool,
+}
+
+/// Picks where a custom command runs. Per-worktree commands (dev servers, URLs) must execute in
+/// the checkout the user is standing in, so that wins whenever it defines the handler. An older
+/// branch that lacks the handler file falls back to the shared checkout's copy and cwd.
+pub fn resolve_custom_command_location(
+    invocation_cwd: Option<str>,
+    shared_cwd: Option<str>,
+    fallback_cwd: str,
+    resolve: str -> ResolvedHandler from { resolve } fails E,
+) -> ResolvedLocation fails E {
+    let primary = match invocation_cwd {
+        .Some(cwd) => cwd.clone(),
+        .None => match shared_cwd {
+            .Some(cwd) => cwd.clone(),
+            .None => fallback_cwd.clone(),
+        },
+    }
+    let handler = resolve(primary)?
+
+    let .Some(shared) = shared_cwd else {
+        return ResolvedLocation { cwd: primary, handler, fell_back_to_shared: false }
+    }
+    if handler.exists || shared == primary {
+        return ResolvedLocation { cwd: primary, handler, fell_back_to_shared: false }
+    }
+
+    let shared_handler = resolve(shared)?
+    if shared_handler.exists {
+        return ResolvedLocation { cwd: shared.clone(), handler: shared_handler, fell_back_to_shared: true }
+    }
+
+    // Neither has it: report against the invoking checkout, which is what the user is looking at.
+    ResolvedLocation { cwd: primary, handler, fell_back_to_shared: false }
+}
+
+const MODULE_EXTENSIONS: [str; 6] = ["js", "cjs", "mjs", "ts", "cts", "mts"]
+const INDEX_CANDIDATES: [str; 6] = ["index.js", "index.cjs", "index.mjs", "index.ts", "index.cts", "index.mts"]
+
+pub fn resolve_handler_file(handler: str, cwd: str, command_name: str) -> ResolvedHandler needs { std.sys.Fs } fails { Fault } {
+    let resolved = if std.path.is_abs(handler) { handler.clone() } else { std.path.join(cwd, handler) }
+
+    if !path_exists(resolved) {
+        return ResolvedHandler { path: resolved, exists: false, is_module: false }
+    }
+
+    if is_dir(resolved) {
+        for candidate in INDEX_CANDIDATES {
+            let path = std.path.join(resolved, candidate)
+            if is_file(path) { return ResolvedHandler { path, exists: true, is_module: true } }
+        }
+        fail fault("Custom command \"$command_name\" handler directory missing index file")
+    }
+
+    let ext = extension_of(resolved)
+    let is_module = false
+    for known in MODULE_EXTENSIONS {
+        if known == ext { is_module = true }
+    }
+    ResolvedHandler { path: resolved, exists: true, is_module }
+}
+
+/// Runs the handler attached to the terminal. A handler that fails ends devctl with its status.
+priv fn run_process(program: str, args: Vec<str>, cwd: str, display_name: str) needs { std.sys.Env, std.sys.Process, Session } fails { Fault } {
+    let exit = run_attached(Spawn { program: program.clone(), args: args.clone(), cwd: cwd.clone() }) catch {
+        std.sys.IoError { kind, .. } => fail fault("Failed to run custom command \"$display_name\": ${kind.message()}"),
+    }
+    let code = exit_code(exit)
+    if code != 0 { exit_with(code) }
+}
+
+/// What a module handler receives as its single argument.
+pub fn build_payload(args: Vec<str>, command_name: str, cwd: str, project: Option<Project>, shared: Option<Project>) -> Value {
+    let project_json = match project {
+        .Some(p) => p.to_json(),
+        .None => Value.Null,
+    }
+    let shared_json = match shared {
+        .Some(p) => p.to_json(),
+        .None => Value.Null,
+    }
+
+    let array: Vec<str> = [command_name.clone()]
+    for a in args { array.push(a.clone()) }
+
+    // Backwards compatibility with gluegun-based custom commands (v3.x)
+    let parameters = Value.empty_map()
+    parameters.set("first", if args.len() > 0 { Value.str(args[0]) } else { Value.Null })
+    parameters.set("second", if args.len() > 1 { Value.str(args[1]) } else { Value.Null })
+    parameters.set("array", Value.strs(array))
+
+    let payload = Value.empty_map()
+    payload.set("args", Value.strs(args))
+    payload.set("argv", Value.strs(args))
+    payload.set("command", Value.str(command_name))
+    payload.set("cwd", Value.str(cwd))
+    payload.set("config", project_json.clone())
+    payload.set("project", project_json)
+    payload.set("shared", shared_json)
+    payload.set("parameters", parameters)
+    payload
+}
+
+/// Entry point for any CLI invocation that doesn't match a built-in command. `raw_args` has
+/// already had `--force-in-worktree` taken out; the session carries that choice.
+pub fn run_custom_command(id: str, raw_args: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, Session } fails { Fault } {
+    if id.is_empty() { fail fault("command not found") }
+
+    let invoked_from = current_dir()?
+
+    // `invocation` is the checkout the user actually ran devctl from. Custom commands are
+    // per-checkout (dev servers, URLs, secrets), so their handler is loaded and executed there,
+    // and it is what handlers see as `config`/`project`, exactly as in devctl 7.
+    //
+    // `shared` is the redirected project (the main checkout when run from a linked worktree).
+    // It owns the Docker stack and is exposed to handlers as `shared` for the few that need
+    // it. The two are the same when not in a worktree or when --force-in-worktree is set.
+    let invocation = get_project_config(invoked_from, LoadOptions { force_in_worktree: .Some(true), quiet: false })
+    let shared = get_project_config(invoked_from, LoadOptions { force_in_worktree: .None, quiet: true })
+
+    let commands: Vec<CommandEntry> = []
+    if invocation is .Some(p) {
+        commands = p.commands.clone()
+    }
+    if commands.is_empty() {
+        if shared is .Some(p) { commands = p.commands.clone() }
+    }
+
+    let handler_spec = ""
+    let found = false
+    for command in commands {
+        if !found && command.name == id {
+            handler_spec = command.handler.clone()
+            found = true
+        }
+    }
+    if !found { fail fault("command $id not found") }
+
+    let invocation_cwd: Option<str> = match invocation {
+        .Some(p) => .Some(p.cwd.clone()),
+        .None => .None,
+    }
+    let shared_cwd: Option<str> = match shared {
+        .Some(p) => .Some(p.cwd.clone()),
+        .None => .None,
+    }
+
+    let location = resolve_custom_command_location(invocation_cwd, shared_cwd, invoked_from) { dir =>
+        resolve_handler_file(handler_spec, dir, id)?
+    }?
+
+    let cwd = location.cwd.clone()
+    let handler = location.handler.clone()
+
+    if location.fell_back_to_shared {
+        let from = invocation_cwd ?? ""
+        warn(yellow("devctl: \"$id\" is not defined in $from; running the main checkout's copy from $cwd"))
+    }
+
+    if !handler.exists {
+        if handler_spec.contains("/") || handler_spec.starts_with(".") {
+            fail fault("Custom command \"$id\" handler not found at ${handler.path}")
+        }
+        return run_process(handler_spec, raw_args, cwd, id)?
+    }
+
+    if is_executable(handler.path) {
+        return run_process(handler.path, raw_args, cwd, id)?
+    }
+
+    if handler.is_module {
+        // Handlers see the config of the checkout they run in.
+        let payload = if shared_cwd == .Some(cwd.clone()) {
+            build_payload(raw_args, id, cwd, shared, shared)
+        } else {
+            build_payload(raw_args, id, cwd, invocation, shared)
+        }
+        return run_module_handler(handler.path, payload, cwd, id)?
+    }
+
+    let sh_args: Vec<str> = [handler.path.clone()]
+    for a in raw_args { sh_args.push(a.clone()) }
+    run_process("sh", sh_args, cwd, id)?
+}

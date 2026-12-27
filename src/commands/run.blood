@@ -1,0 +1,95 @@
+/// Run a one-off command on a service.
+namespace devctl
+
+@derive(cli.Command)
+pub struct RunOptions {
+    @cli.Command(short: "d", help: "Detached mode: Run container in the background")
+    pub detach: bool = false,
+    @cli.Command(help: "Assign a name to the container")
+    pub name: Option<str> = .None,
+    @cli.Command(help: "Override the entrypoint of the image")
+    pub entrypoint: Option<str> = .None,
+    @cli.Command(short: "e", long: "env", help: "Set environment variable")
+    pub env: Vec<str> = [],
+    @cli.Command(short: "l", long: "label", help: "Add or override a label")
+    pub label: Vec<str> = [],
+    @cli.Command(short: "u", help: "Run as specified username or uid")
+    pub user: Option<str> = .None,
+    @cli.Command(help: "Don't start linked services")
+    pub no_deps: bool = false,
+    @cli.Command(help: "Remove container after run")
+    pub rm: bool = false,
+    @cli.Command(short: "p", long: "publish", help: "Publish a container's port(s)")
+    pub publish: Vec<str> = [],
+    @cli.Command(help: "Run with the service's ports enabled")
+    pub service_ports: bool = false,
+    @cli.Command(help: "Use the service's network aliases")
+    pub use_aliases: bool = false,
+    @cli.Command(short: "v", long: "volume", help: "Bind mount a volume")
+    pub volume: Vec<str> = [],
+    @cli.Command(short: "T", long: "no-TTY", help: "Disable pseudo-tty allocation")
+    pub no_tty: bool = false,
+    @cli.Command(short: "w", help: "Working directory inside the container")
+    pub workdir: Option<str> = .None,
+    /// service name, command, and any extra args
+    @cli.Command(positional: true, trailing_var_arg: true, allow_hyphen_values: true, help: "Service name, command to run, and its arguments")
+    pub rest: Vec<str> = [],
+}
+
+/// The `docker compose` arguments `devctl run` stands for.
+pub fn run_args(options: RunOptions) -> Vec<str> {
+    let cmd: Vec<str> = ["run"]
+
+    if options.detach { cmd.push("-d") }
+    if options.name is .Some(name) {
+        cmd.push("--name")
+        cmd.push(name.clone())
+    }
+    if options.entrypoint is .Some(entrypoint) {
+        cmd.push("--entrypoint")
+        cmd.push(entrypoint.clone())
+    }
+    if options.user is .Some(user) {
+        cmd.push("-u")
+        cmd.push(user.clone())
+    }
+    if options.no_deps { cmd.push("--no-deps") }
+    if options.rm { cmd.push("--rm") }
+    if options.service_ports { cmd.push("--service-ports") }
+    if options.use_aliases { cmd.push("--use-aliases") }
+    if options.no_tty { cmd.push("-T") }
+    if options.workdir is .Some(workdir) {
+        cmd.push("-w")
+        cmd.push(workdir.clone())
+    }
+    for env in options.env {
+        cmd.push("-e")
+        cmd.push(env.clone())
+    }
+    for label in options.label {
+        cmd.push("-l")
+        cmd.push(label.clone())
+    }
+    for publish in options.publish {
+        cmd.push("-p")
+        cmd.push(publish.clone())
+    }
+    for volume in options.volume {
+        cmd.push("-v")
+        cmd.push(volume.clone())
+    }
+
+    for arg in options.rest { cmd.push(arg.clone()) }
+    cmd
+}
+
+pub fn run_run(project: Project, options: RunOptions) needs { std.sys.Fs, std.sys.Env, std.sys.Process, Session } fails { Fault } {
+    if options.rest.is_empty() {
+        fail fault("Usage: devctl run [flags] <service> [command...]")
+    }
+    if !path_exists(project.paths.compose) {
+        fail fault("No docker-compose file found. Run compile or switch first.")
+    }
+
+    compose_interactive(project.paths.compose, run_args(options))?
+}

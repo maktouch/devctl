@@ -1,0 +1,295 @@
+/// Interactive prompts on the terminal: confirm, text input, pick one, pick several. They draw
+/// on stderr, so a command's stdout stays clean for pipes.
+namespace devctl
+
+@derive(Copy, std.Eq)
+pub enum Key {
+    Up,
+    Down,
+    Enter,
+    Space,
+    Escape,
+    /// Ctrl-C.
+    Interrupt,
+    Backspace,
+    Char { byte: u8 },
+    Unknown,
+}
+
+/// The key at the front of `input` and how many bytes it took. `input` must not be empty.
+pub fn decode_key(input: std.bytes.Bytes) -> (Key, u64) {
+    let b = input.byte(0)
+    if b == 27 {
+        if input.len() >= 3 && (input.byte(1) == '[' || input.byte(1) == 'O') {
+            // A CSI sequence runs to its final byte; arrows are `ESC [ A` and `ESC [ B`.
+            let end: u64 = 2
+            while end < input.len() && !(input.byte(end) >= 64 && input.byte(end) <= 126) { end += 1 }
+            let last = if end < input.len() { input.byte(end) } else { 0 }
+            let used = if end < input.len() { end + 1 } else { end }
+            if used == 3 && last == 'A' { return (.Up, used) }
+            if used == 3 && last == 'B' { return (.Down, used) }
+            return (.Unknown, used)
+        }
+        return (.Escape, 1)
+    }
+    if b == '\r' || b == '\n' { return (.Enter, 1) }
+    if b == ' ' { return (.Space, 1) }
+    if b == 3 { return (.Interrupt, 1) }
+    if b == 127 || b == 8 { return (.Backspace, 1) }
+    if b < 32 { return (.Unknown, 1) }
+    (.Char { byte: b }, 1)
+}
+
+priv fn err_write(text: str) needs { std.sys.Stdio } {
+    // A terminal that has gone away leaves nothing to draw on.
+    let _ = try { std.sys.Stdio.write_err_bytes(text)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn require_terminal() needs { std.sys.Stdio } fails { Fault } {
+    if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(2) { fail fault("IO error: not a terminal") }
+}
+
+priv fn enter_raw() -> std.sys.TtyMode needs { std.sys.Stdio, std.sys.Tty } fails { Fault } {
+    let stdin = std.os.from_raw(0)
+    defer { let _ = std.os.into_raw(move stdin) }
+    let saved = std.sys.Tty.raw_mode(stdin) catch {
+        std.sys.IoError { kind, .. } => fail fault("IO error: ${kind.message()}"),
+    }
+    // Hide the cursor while a list is on screen.
+    err_write("\x1b[?25l")
+    saved
+}
+
+priv fn leave_raw(saved: std.sys.TtyMode) needs { std.sys.Stdio, std.sys.Tty } {
+    let stdin = std.os.from_raw(0)
+    defer { let _ = std.os.into_raw(move stdin) }
+    let _ = try { std.sys.Tty.restore(stdin, saved)?; true } catch { std.sys.IoError { .. } => false }
+    err_write("\x1b[?25h")
+}
+
+/// The next key press. Raw mode turns Ctrl-C into a byte, so it is acted on here: the terminal
+/// is put back and devctl ends the way an interrupted program does.
+priv fn next_key(mut pending: std.bytes.Bytes, saved: std.sys.TtyMode) -> Key needs { std.sys.Stdio, std.sys.Tty, std.sys.Process } fails { Fault } {
+    if pending.is_empty() {
+        let n = std.sys.Stdio.read_in(mut pending) catch {
+            std.sys.IoError { kind, .. } => fail fault("IO error: ${kind.message()}"),
+        }
+        if n == 0 { fail fault("IO error: unexpected end of input") }
+    }
+    let (key, used) = decode_key(pending)
+    pending.consume(used)
+    if key == Key.Interrupt {
+        leave_raw(saved)
+        err_write("\r\n")
+        exit_with(130)
+    }
+    key
+}
+
+/// How many terminal rows `lines` take on a terminal `cols` wide.
+pub fn rows_of(lines: Vec<str>, cols: u64) -> u64 {
+    let rows: u64 = 0
+    for line in lines {
+        let w = visible_width(line)
+        rows += if cols == 0 || w <= cols { 1 } else { (w + cols - 1) / cols }
+    }
+    rows
+}
+
+/// Replaces the frame drawn last (`drawn` rows of it) with `lines`, leaving the cursor at the
+/// end of the last one.
+priv fn redraw(lines: Vec<str>, mut drawn: u64) needs { std.sys.Stdio, std.sys.Tty } {
+    let out = "\r"
+    if drawn > 1 { out.push("\x1b[${drawn - 1}A") }
+    out.push("\x1b[J")
+    out.push(std.text.join(lines, "\r\n"))
+    err_write(out)
+    drawn = rows_of(lines, terminal_width(2) ?? 80)
+}
+
+/// How many items a list shows at once: the terminal's height less room for the prompt.
+priv fn page_size(count: u64) -> u64 needs { std.sys.Stdio, std.sys.Tty } {
+    let rows = terminal_height(2) ?? 24
+    let room = if rows > 6 { rows - 4 } else { 3 }
+    if count < room { count } else { room }
+}
+
+/// The prompt line of a list, saying which page is showing when there are several.
+priv fn list_heading(prompt: str, count: u64, cursor: u64, per_page: u64) -> str {
+    if per_page == 0 || count <= per_page { return "$prompt:" }
+    let pages = (count + per_page - 1) / per_page
+    "$prompt [Page ${cursor / per_page + 1}/$pages]:"
+}
+
+/// What a pick-one prompt shows: the prompt, then the page of items around the cursor.
+pub fn select_frame(prompt: str, items: Vec<str>, cursor: u64, per_page: u64) -> Vec<str> {
+    let lines: Vec<str> = [list_heading(prompt, items.len(), cursor, per_page)]
+    if per_page == 0 { return lines }
+    let start = cursor / per_page * per_page
+    for i in start..items.len() {
+        if i >= start + per_page { break }
+        let mark = if i == cursor { ">" } else { " " }
+        lines.push("$mark ${items[i]}")
+    }
+    lines
+}
+
+/// What a pick-several prompt shows: like `select_frame`, each item with its checkbox.
+pub fn multi_select_frame(prompt: str, items: Vec<str>, checked: Vec<bool>, cursor: u64, per_page: u64) -> Vec<str> {
+    let lines: Vec<str> = [list_heading(prompt, items.len(), cursor, per_page)]
+    if per_page == 0 { return lines }
+    let start = cursor / per_page * per_page
+    for i in start..items.len() {
+        if i >= start + per_page { break }
+        let mark = if i == cursor { ">" } else { " " }
+        let box = if checked[i] { "[x]" } else { "[ ]" }
+        lines.push("$mark $box ${items[i]}")
+    }
+    lines
+}
+
+/// Asks a yes/no question; Enter takes `default`.
+pub fn prompt_confirm(prompt: str, default: bool) -> bool needs { std.sys.Stdio, std.sys.Tty, std.sys.Process } fails { Fault } {
+    require_terminal()?
+    let hint = if default { "[Y/n]" } else { "[y/N]" }
+    let saved = enter_raw()?
+    let pending = std.bytes.Bytes.new()
+    let drawn: u64 = 0
+    redraw(["$prompt $hint "], mut drawn)
+    let answer = default
+    loop {
+        let key = try { next_key(mut pending, saved)? } catch {
+            Fault { message } => {
+                leave_raw(saved)
+                fail fault(message)
+            },
+        }
+        match key {
+            .Enter => break,
+            .Char { byte } => {
+                if byte == 'y' || byte == 'Y' {
+                    answer = true
+                    break
+                }
+                if byte == 'n' || byte == 'N' {
+                    answer = false
+                    break
+                }
+            },
+            _ => (),
+        }
+    }
+    let word = if answer { "yes" } else { "no" }
+    redraw(["$prompt $word"], mut drawn)
+    err_write("\r\n")
+    leave_raw(saved)
+    answer
+}
+
+/// Asks for a line of text; an empty answer takes `default`.
+pub fn prompt_input(prompt: str, default: str) -> str needs { std.sys.Stdio } fails { Fault } {
+    require_terminal()?
+    err_write("$prompt [$default]: ")
+    // The terminal's own line editing applies here: a read returns once Enter is pressed.
+    let typed = std.bytes.Bytes.new()
+    loop {
+        let n = std.sys.Stdio.read_in(mut typed) catch {
+            std.sys.IoError { kind, .. } => fail fault("IO error: ${kind.message()}"),
+        }
+        if n == 0 { break }
+        if typed.byte(typed.len() - 1) == '\n' { break }
+    }
+    let text = std.text.from_utf8_lossy(typed.view_of())
+    let line = text.split("\n")[0].clone()
+    if line.ends_with("\r") { line = line[0..line.len() - 1].clone() }
+    if line.is_empty() { default.clone() } else { line }
+}
+
+/// Asks for one of `items`; arrows or j/k move, Enter or Space picks. Returns its index.
+pub fn prompt_select(prompt: str, items: Vec<str>, default: u64) -> u64 needs { std.sys.Stdio, std.sys.Tty, std.sys.Process } fails { Fault } {
+    require_terminal()?
+    if items.is_empty() { fail fault("IO error: nothing to choose from") }
+    let saved = enter_raw()?
+    let pending = std.bytes.Bytes.new()
+    let drawn: u64 = 0
+    let cursor = if default < items.len() { default } else { 0 }
+    let per_page = page_size(items.len())
+    loop {
+        redraw(select_frame(prompt, items, cursor, per_page), mut drawn)
+        let key = try { next_key(mut pending, saved)? } catch {
+            Fault { message } => {
+                leave_raw(saved)
+                fail fault(message)
+            },
+        }
+        match key {
+            .Up => { cursor = if cursor == 0 { items.len() - 1 } else { cursor - 1 } },
+            .Down => { cursor = if cursor + 1 == items.len() { 0 } else { cursor + 1 } },
+            .Enter | .Space => break,
+            .Char { byte } => {
+                if byte == 'k' { cursor = if cursor == 0 { items.len() - 1 } else { cursor - 1 } }
+                if byte == 'j' { cursor = if cursor + 1 == items.len() { 0 } else { cursor + 1 } }
+            },
+            _ => (),
+        }
+    }
+    redraw(["$prompt: ${items[cursor]}"], mut drawn)
+    err_write("\r\n")
+    leave_raw(saved)
+    cursor
+}
+
+/// Asks for any number of `items`; Space toggles, `a` toggles all, Enter confirms. Returns the
+/// chosen indexes in list order.
+pub fn prompt_multi_select(prompt: str, items: Vec<str>, defaults: Vec<bool>) -> Vec<u64> needs { std.sys.Stdio, std.sys.Tty, std.sys.Process } fails { Fault } {
+    require_terminal()?
+    let checked: Vec<bool> = []
+    for i in 0..items.len() { checked.push(i < defaults.len() && defaults[i]) }
+    let chosen: Vec<u64> = []
+    if items.is_empty() { return chosen }
+
+    let saved = enter_raw()?
+    let pending = std.bytes.Bytes.new()
+    let drawn: u64 = 0
+    let cursor: u64 = 0
+    let per_page = page_size(items.len())
+    loop {
+        redraw(multi_select_frame(prompt, items, checked, cursor, per_page), mut drawn)
+        let key = try { next_key(mut pending, saved)? } catch {
+            Fault { message } => {
+                leave_raw(saved)
+                fail fault(message)
+            },
+        }
+        match key {
+            .Up => { cursor = if cursor == 0 { items.len() - 1 } else { cursor - 1 } },
+            .Down => { cursor = if cursor + 1 == items.len() { 0 } else { cursor + 1 } },
+            .Space => { checked[cursor] = !checked[cursor] },
+            .Enter => break,
+            .Char { byte } => {
+                if byte == 'k' { cursor = if cursor == 0 { items.len() - 1 } else { cursor - 1 } }
+                if byte == 'j' { cursor = if cursor + 1 == items.len() { 0 } else { cursor + 1 } }
+                if byte == 'a' {
+                    let all = true
+                    for c in checked {
+                        if !c { all = false }
+                    }
+                    for i in 0..checked.len() { checked[i] = !all }
+                }
+            },
+            _ => (),
+        }
+    }
+
+    let names: Vec<str> = []
+    for i in 0..items.len() {
+        if checked[i] {
+            chosen.push(i)
+            names.push(items[i].clone())
+        }
+    }
+    redraw(["$prompt: ${std.text.join(names, ", ")}"], mut drawn)
+    err_write("\r\n")
+    leave_raw(saved)
+    chosen
+}

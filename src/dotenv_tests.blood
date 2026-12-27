@@ -1,0 +1,51 @@
+namespace devctl
+
+priv fn json(text: str) -> Value fails { Fault } {
+    json_parse(text)?
+}
+
+// parseEnv
+
+test "dotenv: parses simple key value pairs" {
+    assert value_eq(parse_env("FOO=bar\nBAZ=qux"), json("{\"FOO\":\"bar\",\"BAZ\":\"qux\"}")?)
+}
+
+test "dotenv: json decodes quoted and numeric values" {
+    let parsed = parse_env("NAME=\"hello world\"\nPORT=3000\nFLAG=true")
+    assert value_eq(parsed.get("NAME") ?? .Null, Value.str("hello world"))
+    assert value_eq(parsed.get("PORT") ?? .Null, .Int { value: 3000 })
+    assert value_eq(parsed.get("FLAG") ?? .Null, .Bool { value: true })
+}
+
+test "dotenv: keeps everything after the first equals in the value" {
+    let parsed = parse_env("DATABASE_URL=mysql://user:pass@host:3306/db?a=1&b=2")
+    assert parsed.entries().len() == 1
+    assert parsed.get_str("DATABASE_URL") == .Some("mysql://user:pass@host:3306/db?a=1&b=2")
+}
+
+test "dotenv: skips blank lines comments without equals and rows with empty keys" {
+    assert value_eq(parse_env("\n# comment\n=nokey\nGOOD=1\n"), json("{\"GOOD\":1}")?)
+}
+
+test "dotenv: trims whitespace and carriage returns around keys and values" {
+    assert value_eq(parse_env("  KEY  =  value \r\nOTHER=2\r"), json("{\"KEY\":\"value\",\"OTHER\":2}")?)
+}
+
+test "dotenv: last occurrence of a duplicated key wins" {
+    assert value_eq(parse_env("A=1\nA=2"), json("{\"A\":2}")?)
+}
+
+// stringifyToEnv
+
+test "dotenv: writes one json encoded value per line" {
+    assert stringify_to_env(json("{\"FOO\":\"bar\",\"PORT\":3000}")?) == "FOO=\"bar\"\nPORT=3000"
+}
+
+test "dotenv: round trips through parse_env" {
+    let original = json("{\"STR\":\"hello world\",\"NUM\":42,\"BOOL\":false,\"URL\":\"https://x.dev/a?b=c\"}")?
+    assert value_eq(parse_env(stringify_to_env(original)), original)
+}
+
+test "dotenv: empty object produces an empty string" {
+    assert stringify_to_env(Value.empty_map()) == ""
+}

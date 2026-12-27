@@ -1,0 +1,101 @@
+/// Interactive selection of services and environment (hidden command).
+namespace devctl
+
+priv struct Choice {
+    name: str,
+    always: bool,
+}
+
+priv fn service_choices(project: Project) -> Vec<Choice> {
+    let choices: Vec<Choice> = []
+    for service in project.services.map_values() {
+        let .Some(name) = service.get_str("name") else { continue }
+        let always = service.get_str("category") == .Some("always")
+        choices.push(Choice { name, always })
+    }
+    choices.sort_by_key { c => std.text.lower(c.name) }
+    choices
+}
+
+pub struct Selection {
+    pub services: Vec<str>,
+    pub environment: str,
+}
+
+/// Prompt for services + environment.
+pub fn prompt_selection(project: Project) -> Selection needs { std.sys.Stdio, std.sys.Tty, std.sys.Process } fails { Fault } {
+    let current = project.current_services()
+
+    let items: Vec<str> = []
+    let defaults: Vec<bool> = []
+    let always: Vec<str> = []
+    for choice in service_choices(project) {
+        if choice.always {
+            always.push(choice.name.clone())
+        } else {
+            defaults.push(current.contains(choice.name))
+            items.push(choice.name.clone())
+        }
+    }
+
+    let services: Vec<str> = []
+    if !items.is_empty() {
+        for i in prompt_multi_select("Which services do you want to work on?", items, defaults)? {
+            services.push(items[i].clone())
+        }
+    }
+    for name in always { services.push(name.clone()) }
+
+    // Ask which environment
+    let names: Vec<str> = []
+    let labels: Vec<str> = []
+    for env in project.environment.map_values() {
+        let name = env.get_str("name") ?? ""
+        let desc = env.get_str("description") ?? ""
+        labels.push(if desc.is_empty() { name.clone() } else { "$name - $desc" })
+        names.push(name)
+    }
+
+    let environment = if names.len() == 1 {
+        names[0].clone()
+    } else {
+        let default_index: u64 = 0
+        if project.current_environment() is .Some(now) {
+            for i in 0..names.len() {
+                if names[i] == now {
+                    default_index = i
+                    break
+                }
+            }
+        }
+        let picked = prompt_select("Which environment do you want to use?", labels, default_index)?
+        names[picked].clone()
+    }
+
+    Selection { services, environment }
+}
+
+/// Get the Docker host address for containers to reach the host machine. Modern Docker Desktop
+/// supports host.docker.internal which automatically resolves to the host machine's IP address.
+pub fn get_docker_host() -> Value {
+    let dockerhost = Value.empty_map()
+    dockerhost.set("address", Value.str("host.docker.internal"))
+    dockerhost.set("interfaceName", Value.str("docker0"))
+    dockerhost
+}
+
+/// The `.devctl-current.yaml` document for a selection.
+pub fn current_document(selection: Selection, move dockerhost: Value) -> str {
+    let current = Value.empty_map()
+    current.set("services", Value.strs(selection.services))
+    current.set("environment", Value.str(selection.environment))
+    current.set("dockerhost", dockerhost)
+    yaml_emit(current)
+}
+
+pub fn run_switch_current(project: Project) needs { std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Process } fails { Fault } {
+    say("Running switch-current")
+
+    let selection = prompt_selection(project)?
+    write_file(project.paths.current, current_document(selection, get_docker_host()))?
+}

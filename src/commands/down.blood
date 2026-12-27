@@ -1,0 +1,44 @@
+/// Stops containers and removes containers, networks, volumes, and images created by `up`.
+namespace devctl
+
+@derive(cli.Command, Copy)
+pub struct DownOptions {
+    @cli.Command(help: "Tear down all tracked devctl projects")
+    pub all: bool = false,
+    @cli.Command(help: "Skip confirmation prompts and destroy stale containers automatically")
+    pub force: bool = false,
+}
+
+pub fn run_down(project: Project, options: DownOptions) needs { Sys } fails { Fault } {
+    let current_compose = project.paths.compose.clone()
+
+    let states = get_all_states()
+
+    for state in states {
+        let is_same_project = state.compose_path == current_compose
+        if !options.all && !is_same_project { continue }
+
+        if path_exists(state.compose_path) {
+            let _ = compose_capture(state.compose_path, ["down", "--remove-orphans"], .Some("Shutting down ${state.compose_path}"))?
+        } else if !state.containers.is_empty() {
+            let should_destroy = options.force
+                || prompt_confirm("The project at ${state.compose_path} no longer exists. Destroy its docker containers?", true)?
+
+            if should_destroy {
+                say("Removing orphaned containers...")
+                force_remove_containers(state.containers)
+            }
+        }
+
+        remove_state_by_compose_path(state.compose_path)?
+    }
+
+    // Shut down current project instances (if not already handled above)
+    let already_handled = false
+    for state in states {
+        if state.compose_path == current_compose { already_handled = true }
+    }
+    if !already_handled && path_exists(current_compose) {
+        let _ = compose_capture(current_compose, ["down", "--remove-orphans"], .Some("Removing orphans container"))?
+    }
+}

@@ -1,0 +1,261 @@
+/// The host as devctl uses it: printing, files, the environment and child processes, each a thin
+/// wrapper over `std.sys` that speaks in devctl's own terms.
+namespace devctl
+
+pub const FORCE_IN_WORKTREE_ENV: str = "DEVCTL_FORCE_IN_WORKTREE"
+
+/// Whether this run stays in the current git worktree instead of redirecting to the main
+/// checkout: `--force-in-worktree` on the command line, or the environment variable a parent
+/// devctl passed down.
+pub service Session {
+    fn force_in_worktree() -> bool;
+}
+
+pub layer Session.Forced: Session {
+    fn force_in_worktree() -> bool { true }
+}
+
+/// Never forced, whatever the environment says: what tests run under.
+pub layer Session.Off: Session {
+    fn force_in_worktree() -> bool { false }
+}
+
+pub layer Session.FromEnv: Session needs { std.sys.Env } {
+    fn force_in_worktree() -> bool { std.sys.Env.var(FORCE_IN_WORKTREE_ENV) == .Some("1") }
+}
+
+/// Everything a devctl command may touch.
+pub bundle Sys = { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Tty, std.sys.Net, Session }
+
+/// Prints a line to stdout. A closed pipe is not an error worth reporting.
+pub fn say(line: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out("$line\n")?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// Prints a line to stderr.
+pub fn warn(line: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(line)
+}
+
+// --- colors -----------------------------------------------------------------------------
+
+/// Whether output is colored, by the rules the `colored` crate follows: `NO_COLOR` turns it
+/// off, `CLICOLOR_FORCE` turns it on, `CLICOLOR=0` turns it off, and otherwise stdout decides.
+pub fn color_enabled() -> bool needs { std.sys.Env, std.sys.Stdio } {
+    if std.sys.Env.var("NO_COLOR") is .Some(_) { return false }
+    if std.sys.Env.var("CLICOLOR_FORCE") is .Some(v) {
+        if v != "0" { return true }
+    }
+    if std.sys.Env.var("CLICOLOR") is .Some(v) {
+        if v == "0" { return false }
+    }
+    std.sys.Stdio.is_tty(1)
+}
+
+priv fn paint(text: str, code: str) -> str needs { std.sys.Env, std.sys.Stdio } {
+    if color_enabled() { "\x1b[${code}m$text\x1b[0m" } else { text.clone() }
+}
+
+pub fn red(text: str) -> str needs { std.sys.Env, std.sys.Stdio } { paint(text, "31") }
+pub fn green(text: str) -> str needs { std.sys.Env, std.sys.Stdio } { paint(text, "32") }
+pub fn yellow(text: str) -> str needs { std.sys.Env, std.sys.Stdio } { paint(text, "33") }
+pub fn blue(text: str) -> str needs { std.sys.Env, std.sys.Stdio } { paint(text, "34") }
+pub fn magenta(text: str) -> str needs { std.sys.Env, std.sys.Stdio } { paint(text, "35") }
+pub fn cyan(text: str) -> str needs { std.sys.Env, std.sys.Stdio } { paint(text, "36") }
+pub fn dim(text: str) -> str needs { std.sys.Env, std.sys.Stdio } { paint(text, "90") }
+
+// --- files ------------------------------------------------------------------------------
+
+/// The text of the file at `path`, or `.None` when it can't be read as UTF-8 text.
+pub fn read_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => .None,
+    }
+}
+
+/// The text of the file at `path`; a failure names what devctl was `doing`.
+pub fn read_file_for(path: str, doing: str) -> str needs { std.sys.Fs } fails { Fault } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, .. } => fail fault("$doing: ${kind.message()}"),
+        std.Malformed { .. } => fail fault("$doing: stream did not contain valid UTF-8"),
+    }
+}
+
+/// Writes `text` over `path` in place, creating it with mode 0644 if missing.
+/// `std.sys.write_text` is not used here: it syncs every file to disk and creates files as 0600.
+pub fn write_file(path: str, text: str) needs { std.sys.Fs } fails { Fault } {
+    try {
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, std.bytes.of_str(text).view_of())?
+    } catch {
+        std.sys.IoError { kind, .. } => fail fault("writing $path: ${kind.message()}"),
+    }
+}
+
+pub fn make_dirs(path: str) needs { std.sys.Fs } fails { Fault } {
+    try { std.sys.Fs.make_dir_all(path)? } catch {
+        std.sys.IoError { kind, .. } => fail fault("creating $path: ${kind.message()}"),
+    }
+}
+
+/// Metadata for what `path` leads to, following symbolic links.
+priv fn stat_of(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?) } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+pub fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    stat_of(path) is .Some(_)
+}
+
+pub fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    match stat_of(path) {
+        .Some(st) => st.kind is .File,
+        .None => false,
+    }
+}
+
+pub fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    match stat_of(path) {
+        .Some(st) => st.kind is .Dir,
+        .None => false,
+    }
+}
+
+/// Whether any execute bit is set on the file at `path`.
+pub fn is_executable(path: str) -> bool needs { std.sys.Fs } {
+    match stat_of(path) {
+        .Some(st) => (st.mode.to_u64() & 73) != 0,
+        .None => false,
+    }
+}
+
+/// Removes the file at `path`, answering whether it was there to remove.
+pub fn remove_file(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// The directory devctl was started in.
+pub fn current_dir() -> str needs { std.sys.Fs } fails { Fault } {
+    try { std.sys.Fs.resolve(".")? } catch {
+        std.sys.IoError { kind, .. } => fail fault("cannot read the current directory: ${kind.message()}"),
+    }
+}
+
+pub fn home_dir() -> Option<str> needs { std.sys.Env } {
+    std.sys.home_dir()
+}
+
+// --- child processes --------------------------------------------------------------------
+
+/// What a finished child left behind.
+pub struct Captured {
+    pub ok: bool,
+    pub code: u8,
+    pub stdout: str,
+    pub stderr: str,
+}
+
+/// The exit status a child's `Exit` stands for; a signal or an unknown end counts as `1`.
+pub fn exit_code(exit: std.sys.Exit) -> u8 {
+    match exit {
+        .Code { code } => code,
+        .Signal { .. } | .Unknown => 1,
+    }
+}
+
+/// The variables a child gets on top of the inherited environment: the ones the caller asks
+/// for, plus the worktree override when this run was forced on the command line.
+priv fn extra_env(asked: Vec<(str, str)>) -> Vec<(str, str)> needs { std.sys.Env, Session } {
+    let extra: Vec<(str, str)> = asked.clone()
+    if Session.force_in_worktree() && !(std.sys.Env.var(FORCE_IN_WORKTREE_ENV) == .Some("1")) {
+        extra.push((FORCE_IN_WORKTREE_ENV, "1"))
+    }
+    extra
+}
+
+/// How a child's stdout and stderr are treated while devctl waits for it.
+@derive(Copy, std.Eq)
+pub enum Streams {
+    /// Both kept in the result.
+    Capture,
+    /// Stdout kept, stderr dropped.
+    CaptureStdout,
+    /// Both dropped.
+    Discard,
+}
+
+pub struct Spawn {
+    pub program: str,
+    pub args: Vec<str> = [],
+    /// The child's working directory; empty keeps devctl's own.
+    pub cwd: str = "",
+    pub env: Vec<(str, str)> = [],
+}
+
+/// Runs `spawn` to completion with stdin closed. Fails only when the program can't be started.
+pub fn run_captured(spawn: Spawn, streams: Streams) -> Captured needs { std.sys.Env, std.sys.Process, Session } fails { std.sys.IoError } {
+    let cmd = std.sys.command(spawn.program)
+    for a in spawn.args { std.sys.arg(mut cmd, a) }
+    if !spawn.cwd.is_empty() { std.sys.in_dir(mut cmd, spawn.cwd) }
+    match streams {
+        .Capture => (),
+        .CaptureStdout => { cmd.stderr = .Null },
+        .Discard => {
+            cmd.stdout = .Null
+            cmd.stderr = .Null
+        },
+    }
+    let extra = extra_env(spawn.env)
+    if !extra.is_empty() {
+        let vars: Vec<str> = []
+        for (key, value) in std.sys.Env.vars() {
+            let overridden = false
+            for (k, _v) in extra {
+                if k == key { overridden = true }
+            }
+            if !overridden { vars.push("$key=$value") }
+        }
+        for (k, v) in extra { vars.push("$k=$v") }
+        cmd.env = .Some(vars)
+    }
+    let output = std.sys.Process.run_status(cmd)?
+    Captured {
+        ok: output.status == std.sys.Exit.Code { code: 0 },
+        code: exit_code(output.status),
+        stdout: output.stdout.clone(),
+        stderr: output.stderr.clone(),
+    }
+}
+
+/// Runs `spawn` attached to devctl's own stdin, stdout and stderr, and returns how it ended.
+pub fn run_attached(spawn: Spawn) -> std.sys.Exit needs { std.sys.Env, std.sys.Process, Session } fails { std.sys.IoError } {
+    let argv: Vec<std.bytes.Bytes> = [std.bytes.Bytes.from_vec(std.bytes.of_str(spawn.program))]
+    for a in spawn.args { argv.push(std.bytes.Bytes.from_vec(std.bytes.of_str(a))) }
+    let cmd = std.sys.RawCommand.new(move argv)
+    if !spawn.cwd.is_empty() { cmd.in_dir(spawn.cwd) }
+    let extra = extra_env(spawn.env)
+    if !extra.is_empty() {
+        let env = std.sys.Env.snapshot()
+        for (k, v) in extra {
+            env = try { env.set(k, v)? } catch {
+                std.Malformed { .. } => fail std.sys.io(.Invalid, spawn.program),
+            }
+        }
+        cmd.env = .Some(env)
+    }
+    std.sys.run_raw_inherit(cmd, std.sys.SpawnOptions {
+        stdin: .Inherit,
+        stdout: .Inherit,
+        stderr: .Inherit,
+        own_group: false,
+        reset_sigpipe: false,
+    })?
+}
+
+/// Ends devctl with `code`, as a child's failure ends its parent.
+pub fn exit_with(code: u8) needs { std.sys.Process } {
+    std.sys.Process.exit(code)
+}
