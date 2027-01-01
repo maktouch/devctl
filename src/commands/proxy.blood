@@ -29,6 +29,9 @@ pub fn run_proxy_start() needs { Sys } fails { Fault } {
         return
     }
 
+    // Checked here because a failed start below is reported without its cause.
+    let _ = proxy_bind()?
+
     say("Starting Caddy proxy...")
     let started = try { start_caddy()?; true } catch { Fault { .. } => false }
     if started {
