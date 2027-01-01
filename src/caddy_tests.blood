@@ -63,6 +63,56 @@ test "caddy: returns an empty list for content without site blocks" {
     assert extract_hostnames("# nothing here\n").is_empty()
 }
 
+// master Caddyfile
+
+/// The master Caddyfile devctl writes under `home`, with `proxy_yaml` as its `proxy.yaml` if given.
+priv fn master_caddyfile_for(home: str, proxy_yaml: Option<str>) -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed, Fault } {
+    if proxy_yaml is .Some(text) { put(home, ".config/devctl/proxy.yaml", text)? }
+    generate_master_caddyfile()?
+    std.sys.Fs.read_text(std.path.join(home, ".config/devctl/Caddyfile"))?
+}
+
+test "caddy: the master caddyfile leaves the addresses to caddy unless proxy.yaml sets them" {
+    provide { std.sys.Host } {
+        let home = fresh_root("devctl_caddy")?
+        let patch = std.sys.EnvPatch.new().set("HOME", home)?
+        provide { std.sys.Env.Overlay(move patch) } {
+            let unset = "{\n\t# Managed by devctl proxy\n}\n\nimport $home/.config/devctl/caddy.d/*.caddy\n"
+            assert master_caddyfile_for(home, .None)? == unset
+            for blank in ["", "\n", "# bind: 127.0.0.1\n", "bind:\n", "bind: \" \"\n"] {
+                assert master_caddyfile_for(home, .Some(blank.clone()))? == unset
+            }
+        }
+        std.sys.Fs.remove_tree(home)?
+    }
+}
+
+test "caddy: the master caddyfile binds to the addresses proxy.yaml sets" {
+    provide { std.sys.Host } {
+        let home = fresh_root("devctl_caddy")?
+        let patch = std.sys.EnvPatch.new().set("HOME", home)?
+        provide { std.sys.Env.Overlay(move patch) } {
+            assert master_caddyfile_for(home, .Some("bind: 127.0.0.1 [::1]\n"))? == "{\n\t# Managed by devctl proxy\n\tdefault_bind 127.0.0.1 [::1]\n}\n\nimport $home/.config/devctl/caddy.d/*.caddy\n"
+        }
+        std.sys.Fs.remove_tree(home)?
+    }
+}
+
+test "caddy: a malformed proxy.yaml is an error that names the file" {
+    provide { std.sys.Host } {
+        let home = fresh_root("devctl_caddy")?
+        let patch = std.sys.EnvPatch.new().set("HOME", home)?
+        provide { std.sys.Env.Overlay(move patch) } {
+            for malformed in ["bind: \"127.0.0.1\n", "127.0.0.1\n", "bnd: 127.0.0.1\n", "bind: [::]\n"] {
+                put(home, ".config/devctl/proxy.yaml", malformed)?
+                let message = try { generate_master_caddyfile()?; "" } catch { Fault { message } => message }
+                assert message.contains("$home/.config/devctl/proxy.yaml: ")
+            }
+        }
+        std.sys.Fs.remove_tree(home)?
+    }
+}
+
 // admin endpoint and lsof parsing
 
 test "caddy: reads the status code of an http response" {

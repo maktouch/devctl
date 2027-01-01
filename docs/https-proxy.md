@@ -24,6 +24,8 @@ The DevCTL proxy is a reverse proxy that runs in a Docker container and routes H
 - **Smart routing** - Host-based and path-based routing with specificity matching
 - **Automatic configuration** - Compiles from your `.devctl.yaml` into Docker Compose
 
+This guide is about the Docker proxy of a project. For the Caddy proxy that `devctl proxy` manages, and the addresses it listens on, see [Caddy Proxy](../readme.md#caddy-proxy).
+
 ## Quick Start
 
 ### Basic HTTP Proxy

@@ -111,8 +111,33 @@ pub fn extract_hostnames(content: str) -> Vec<str> {
     seen
 }
 
+/// The addresses this machine's `proxy.yaml` has Caddy listen on, separated by spaces. Empty when
+/// it sets none, which leaves Caddy's own default, every address. Anything else in the file is an
+/// error: a mistyped setting must not quietly open the proxy to the network.
+pub fn proxy_bind() -> str needs { std.sys.Fs, std.sys.Env } fails { Fault } {
+    let path = std.path.join(config_dir(), "proxy.yaml")
+    if !path_exists(path) { return "" }
+
+    let settings = read_yaml(path)?
+    if settings.is_null() { return "" }
+    if !settings.is_map() { fail fault("$path: expected a setting like `bind: 127.0.0.1`") }
+    for entry in settings.entries() {
+        if entry.key.as_str() != .Some("bind") {
+            fail fault("$path: unknown setting `${scalar_to_string(entry.key)}`, expected `bind`")
+        }
+    }
+
+    match settings.get("bind") {
+        .None | .Some(.Null) => "",
+        .Some(.Str { value }) => std.text.join(std.text.split_whitespace(value), " "),
+        .Some(_) => fail fault("$path: `bind` must be a string of addresses separated by spaces, in quotes if it starts with `[`"),
+    }
+}
+
 pub fn generate_master_caddyfile() needs { std.sys.Fs, std.sys.Env } fails { Fault } {
-    let content = "{\n\t# Managed by devctl proxy\n}\n\nimport ${caddy_dir()}/*.caddy\n"
+    let bind = proxy_bind()?
+    let bind_line = if bind.is_empty() { "" } else { "\tdefault_bind $bind\n" }
+    let content = "{\n\t# Managed by devctl proxy\n$bind_line}\n\nimport ${caddy_dir()}/*.caddy\n"
     make_dirs(config_dir())?
     write_file(master_caddyfile(), content)?
 }

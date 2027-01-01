@@ -70,6 +70,23 @@ devctl --help
 - `devctl run` - Run one-off commands
 - `devctl secrets` - Pull secrets from configured providers
 - `devctl compile` - Generate docker-compose.yaml (advanced)
+- `devctl proxy` - Manage the local Caddy reverse proxy (`start`, `stop`, `reload`, `add`, `remove`)
+
+## Caddy Proxy
+
+`devctl proxy` runs one Caddy per machine, shared by all projects. Its main Caddyfile is generated at `~/.config/devctl/Caddyfile` and imports the sites registered with `devctl proxy add`.
+
+By default, sites listen on all addresses of the machine. To choose the addresses, create `~/.config/devctl/proxy.yaml`:
+
+```yaml
+bind: 127.0.0.1
+```
+
+Then run `devctl proxy reload`, or `devctl proxy start` if the proxy is not running. Separate several addresses with spaces, for example `bind: 127.0.0.1 [::1]`. A site with its own `bind` line keeps it.
+
+This helps on a Linux machine that also runs Tailscale Serve, which holds port 443 of the machine's Tailscale addresses. A proxy on all addresses cannot share the port with it: whichever starts second fails with `address already in use`. With `bind: 127.0.0.1`, both run.
+
+macOS refuses `127.0.0.1` on ports below 1024 to a process without root, so use that value on Linux, or when Caddy runs as root.
 
 ## Git Worktrees
 
